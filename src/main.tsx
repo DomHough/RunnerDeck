@@ -625,7 +625,7 @@ function App() {
                 <p>
                   Remove <strong>{runner.name}</strong> from GitHub and
                   permanently delete its local runner installation, workspaces
-                  and logs.
+                  and foreground logs. macOS service logs are retained.
                 </p>
                 <label>
                   Type the runner name to confirm
