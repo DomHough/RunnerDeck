@@ -24,6 +24,16 @@ type Release = {
   prerelease: boolean;
   newer: boolean;
 };
+type DevicePrompt = {
+  user_code: string;
+  verification_uri: string;
+  expires_in: number;
+  interval: number;
+};
+type DevicePoll =
+  | { status: "pending"; interval: number }
+  | { status: "connected"; login: string; persistent: boolean }
+  | { status: "expired" };
 type LogChunk = { source: string; offset: number; data: string };
 type Registration = {
   repo: string;
@@ -126,9 +136,31 @@ function App() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
   const [modal, setModal] = useState<
-    "register" | "settings" | "destroy" | null
+    "register" | "settings" | "destroy" | "auth" | null
   >(null);
   const [form, setForm] = useState(initialForm);
+  const [platform, setPlatform] = useState("macos");
+  const [clientId, setClientId] = useState("");
+  const [configuredId, setConfiguredId] = useState("");
+  const [device, setDevice] = useState<DevicePrompt | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+  const openAuth = () => {
+    setError("");
+    setModal("auth");
+  };
+  const serviceName =
+    platform === "windows"
+      ? "Windows service"
+      : platform === "linux"
+        ? "systemd service"
+        : "macOS service";
+  const closeModal = () => {
+    if (modal === "auth") {
+      setDevice(null);
+      invoke("cancel_sign_in").catch(() => {});
+    }
+    setModal(null);
+  };
   const [confirmName, setConfirmName] = useState("");
   const [filter, setFilter] = useState("");
   const [dev, setDev] = useState(false);
@@ -181,6 +213,11 @@ function App() {
     poll();
     checkAuth();
     invoke<string>("app_version").then(setVersion);
+    invoke<string>("platform_name").then(setPlatform);
+    invoke<string>("oauth_client_id").then((id) => {
+      setConfiguredId(id);
+      setClientId(id);
+    });
     invoke<{ dev_releases: boolean }>("get_settings")
       .then((s) => setDev(s.dev_releases))
       .catch((e) => setError(message(e)));
@@ -189,6 +226,64 @@ function App() {
       clearTimeout(timer);
     };
   }, []);
+  useEffect(() => {
+    if (!device || modal !== "auth") return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const status = await invoke<DevicePoll>("poll_sign_in");
+        if (!active) return;
+        if (status.status === "connected") {
+          setUsername(status.login);
+          setAuthError("");
+          setDevice(null);
+          setModal(null);
+          if (!status.persistent)
+            setError(
+              "GitHub is connected for this session. The system credential store is unavailable, so sign in again after restarting RunnerDeck.",
+            );
+        } else if (status.status === "expired") {
+          setDevice(null);
+          setError(
+            "The GitHub authorization expired or was declined. Start again to get a new code.",
+          );
+        } else timer = setTimeout(poll, status.interval * 1000);
+      } catch (e) {
+        if (active) {
+          setError(message(e));
+          setDevice(null);
+        }
+      }
+    };
+    timer = setTimeout(poll, device.interval * 1000);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [device, modal]);
+  const startAuth = async () => {
+    setError("");
+    setAuthBusy(true);
+    try {
+      const next = await invoke<DevicePrompt>("begin_sign_in", { clientId });
+      setDevice(next);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+  const signOut = async () => {
+    try {
+      await invoke("sign_out");
+      setUsername("");
+      setAuthError("Sign in to manage GitHub runners");
+      setRelease(undefined);
+    } catch (e) {
+      setError(message(e));
+    }
+  };
   const grouped = new Map<string, Runner[]>();
   for (const r of snapshot.runners.filter((r) =>
     `${r.repo}/${r.name}`.toLowerCase().includes(filter.toLowerCase()),
@@ -264,7 +359,8 @@ function App() {
             className="button primary"
             onClick={() => {
               setForm({ ...initialForm, repo: runner?.repo ?? "" });
-              setModal("register");
+              if (username) setModal("register");
+              else openAuth();
             }}
             disabled={!!busy}
           >
@@ -365,14 +461,14 @@ function App() {
           {authError && (
             <div className="notice">
               <div>
-                <strong>Connect GitHub CLI</strong>
+                <strong>Connect your GitHub account</strong>
                 <p>
-                  Run <code>gh auth login</code> with permission to manage
-                  repository runners, then reconnect.
+                  Sign in to register and manage runners for repositories you
+                  administer.
                 </p>
               </div>
-              <button className="button secondary" onClick={checkAuth}>
-                Reconnect
+              <button className="button primary" onClick={openAuth}>
+                Sign in with GitHub
               </button>
             </div>
           )}
@@ -397,7 +493,7 @@ function App() {
                   <div>
                     <span>Execution mode</span>
                     <strong>
-                      {runner.service ? "macOS service" : "Foreground"}
+                      {runner.service ? serviceName : "Foreground"}
                     </strong>
                   </div>
                   <div>
@@ -462,7 +558,7 @@ function App() {
               </p>
               <button
                 className="button primary"
-                onClick={() => setModal("register")}
+                onClick={() => (username ? setModal("register") : openAuth())}
               >
                 ＋ Register runner
               </button>
@@ -474,7 +570,8 @@ function App() {
         <div
           className="modal-overlay"
           onMouseDown={(e) => {
-            if (e.target === e.currentTarget && !busy) setModal(null);
+            if (e.target === e.currentTarget && !busy && !authBusy)
+              closeModal();
           }}
         >
           <div className="modal" role="dialog" aria-modal="true">
@@ -484,13 +581,15 @@ function App() {
                   ? "Register runner"
                   : modal === "settings"
                     ? "Settings"
-                    : "Destroy runner"}
+                    : modal === "auth"
+                      ? "Sign in to GitHub"
+                      : "Destroy runner"}
               </h2>
               <button
                 aria-label="Close dialog"
                 className="text-button"
-                disabled={!!busy}
-                onClick={() => setModal(null)}
+                disabled={!!busy || authBusy}
+                onClick={closeModal}
               >
                 ✕
               </button>
@@ -498,6 +597,67 @@ function App() {
             {error && (
               <div className="error-banner">
                 <span>{error}</span>
+              </div>
+            )}
+            {modal === "auth" && (
+              <div>
+                {device ? (
+                  <>
+                    <p>
+                      Open GitHub and enter the code below to authorize
+                      RunnerDeck.
+                    </p>
+                    <div
+                      className="device-code"
+                      aria-label="GitHub device code"
+                    >
+                      {device.user_code}
+                    </div>
+                    <button
+                      className="button primary"
+                      onClick={() =>
+                        invoke("open_device_login").catch((e) =>
+                          setError(message(e)),
+                        )
+                      }
+                    >
+                      Open GitHub
+                    </button>
+                    <p className="muted small" style={{ marginTop: 12 }}>
+                      Waiting for GitHub authorization…
+                    </p>
+                    <button className="button secondary" onClick={closeModal}>
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <p>
+                      Authorize RunnerDeck in your browser to manage self-hosted
+                      runners and access releases.
+                    </p>
+                    {!configuredId && (
+                      <label>
+                        GitHub OAuth Client ID
+                        <input
+                          value={clientId}
+                          onChange={(e) => setClientId(e.target.value)}
+                          placeholder="Public OAuth Client ID"
+                        />
+                        <span className="muted small">
+                          Use an OAuth app with Device Flow enabled.
+                        </span>
+                      </label>
+                    )}
+                    <button
+                      className="button primary"
+                      disabled={authBusy || !clientId}
+                      onClick={startAuth}
+                    >
+                      {authBusy ? "Requesting code…" : "Continue with GitHub"}
+                    </button>
+                  </>
+                )}
               </div>
             )}
             {modal === "register" && (
@@ -533,7 +693,13 @@ function App() {
                 <label className="toggle-row">
                   <span>
                     <strong>Install as service</strong>
-                    <small>Use a macOS LaunchAgent to run at login.</small>
+                    <small>
+                      {platform === "windows"
+                        ? "Use Windows Services (administrator required)."
+                        : platform === "linux"
+                          ? "Use a systemd user service at login."
+                          : "Use a macOS LaunchAgent to run at login."}
+                    </small>
                   </span>
                   <input
                     type="checkbox"
@@ -545,7 +711,7 @@ function App() {
                 </label>
                 <p className="muted small">
                   The official runner binary is downloaded and registered using
-                  your GitHub CLI account.
+                  your connected GitHub account.
                 </p>
                 <div className="modal-actions">
                   <button
@@ -574,6 +740,12 @@ function App() {
                   <span>GitHub account</span>
                   <strong>{username || "Disconnected"}</strong>
                 </div>
+                <button
+                  className="button secondary"
+                  onClick={username ? signOut : openAuth}
+                >
+                  {username ? "Sign out" : "Sign in with GitHub"}
+                </button>
                 <label className="toggle-row">
                   <span>
                     <strong>Developer releases</strong>
@@ -625,7 +797,8 @@ function App() {
                 <p>
                   Remove <strong>{runner.name}</strong> from GitHub and
                   permanently delete its local runner installation, workspaces
-                  and foreground logs. macOS service logs are retained.
+                  and foreground logs. Operating system service logs may be
+                  retained.
                 </p>
                 <label>
                   Type the runner name to confirm

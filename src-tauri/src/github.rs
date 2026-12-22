@@ -1,0 +1,302 @@
+use super::{err, state_dir, Result};
+use reqwest::{blocking::Client, Method};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    error::Error,
+    fs,
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const KEYCHAIN: &str = "dev.runnerdeck.github";
+const DEFAULT_CLIENT_ID: &str = include_str!("../oauth-client-id.txt");
+static FLOW: Mutex<Option<DeviceFlow>> = Mutex::new(None);
+static SESSION_TOKEN: Mutex<Option<Credentials>> = Mutex::new(None);
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Credentials {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_at: Option<u64>,
+    client_id: String,
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+impl Credentials {
+    fn from_response(data: &Value, client_id: String) -> Result<Self> {
+        Ok(Self {
+            access_token: data["access_token"]
+                .as_str()
+                .ok_or("GitHub did not return an access token")?
+                .to_owned(),
+            refresh_token: data["refresh_token"].as_str().map(str::to_owned),
+            expires_at: data["expires_in"].as_u64().map(|seconds| now() + seconds),
+            client_id,
+        })
+    }
+    fn expired(&self) -> bool {
+        self.expires_at.is_some_and(|expiry| expiry <= now() + 30)
+    }
+    fn persist(&self) -> bool {
+        serde_json::to_string(self).ok().is_some_and(|json| {
+            credential()
+                .and_then(|entry| entry.set_password(&json).map_err(err))
+                .is_ok()
+        })
+    }
+}
+
+struct DeviceFlow {
+    client_id: String,
+    device_code: String,
+    expires: Instant,
+    next_poll: Instant,
+    interval: Duration,
+}
+#[derive(Serialize, Deserialize)]
+pub struct DevicePrompt {
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Poll {
+    Pending { interval: u64 },
+    Connected { login: String, persistent: bool },
+    Expired,
+}
+
+fn http_error(error: reqwest::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
+}
+pub fn client() -> Result<Client> {
+    Client::builder()
+        .user_agent("RunnerDeck")
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(err)
+}
+fn credential() -> Result<keyring::Entry> {
+    keyring::Entry::new(KEYCHAIN, "github-oauth").map_err(err)
+}
+fn access_token() -> Result<String> {
+    let mut session = SESSION_TOKEN.lock().map_err(err)?;
+    if session.is_none() {
+        let saved = match credential()?.get_password() {
+            Ok(value) => value,
+            Err(keyring::Error::NoEntry) => {
+                return Err("Sign in to GitHub in RunnerDeck first".into())
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Unable to read GitHub sign-in from the system credential store: {e}"
+                ))
+            }
+        };
+        *session = Some(serde_json::from_str(&saved).unwrap_or(Credentials {
+            access_token: saved,
+            refresh_token: None,
+            expires_at: None,
+            client_id: configured_client_id(),
+        }));
+    }
+    let current = session.as_mut().unwrap();
+    if current.expired() {
+        let refresh = current
+            .refresh_token
+            .as_deref()
+            .ok_or("GitHub session expired. Sign in again.")?;
+        let data = oauth_post(
+            "oauth/access_token",
+            &[
+                ("client_id", &current.client_id),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh),
+            ],
+        )?;
+        let mut next = Credentials::from_response(&data, current.client_id.clone())
+            .map_err(|_| "GitHub session expired. Sign in again.")?;
+        if next.refresh_token.is_none() {
+            next.refresh_token = current.refresh_token.clone();
+        }
+        next.persist();
+        *current = next;
+    }
+    Ok(current.access_token.clone())
+}
+fn request(method: Method, endpoint: &str, token: &str) -> Result<Value> {
+    let response = client()?
+        .request(method, format!("https://api.github.com/{endpoint}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .bearer_auth(token)
+        .send()
+        .map_err(http_error)?;
+    let status = response.status();
+    let data: Value = response.json().map_err(err)?;
+    if !status.is_success() {
+        return Err(format!(
+            "GitHub API ({status}): {}",
+            data["message"].as_str().unwrap_or("Request failed")
+        ));
+    }
+    Ok(data)
+}
+pub fn api(method: Method, endpoint: &str) -> Result<Value> {
+    request(method, endpoint, &access_token()?)
+}
+pub fn login() -> Result<String> {
+    api(Method::GET, "user")?["login"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or("GitHub account response is invalid".into())
+}
+pub fn configured_client_id() -> String {
+    fs::read_to_string(
+        state_dir()
+            .map(|p| p.join("oauth-client-id"))
+            .unwrap_or_default(),
+    )
+    .ok()
+    .map(|v| v.trim().to_owned())
+    .filter(|v| !v.is_empty())
+    .unwrap_or_else(|| DEFAULT_CLIENT_ID.trim().to_owned())
+}
+fn oauth_post(endpoint: &str, form: &[(&str, &str)]) -> Result<Value> {
+    let response = client()?
+        .post(format!("https://github.com/login/{endpoint}"))
+        .header("Accept", "application/json")
+        .form(form)
+        .send()
+        .map_err(http_error)?;
+    response.json().map_err(err)
+}
+pub fn begin(client_id: Option<String>) -> Result<DevicePrompt> {
+    let id = client_id
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(configured_client_id)
+        .trim()
+        .to_owned();
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(
+            "Enter the public Client ID of a GitHub OAuth app with Device Flow enabled".into(),
+        );
+    }
+    let data = oauth_post("device/code", &[("client_id", &id), ("scope", "repo")])?;
+    if let Some(error) = data["error_description"].as_str() {
+        return Err(error.into());
+    }
+    let prompt: DevicePrompt = serde_json::from_value(data.clone()).map_err(|_| {
+        format!(
+            "GitHub did not return a device code: {}",
+            data["error"].as_str().unwrap_or("Invalid response")
+        )
+    })?;
+    if prompt.verification_uri != "https://github.com/login/device" {
+        return Err("Invalid GitHub verification URL".into());
+    }
+    let device_code = data["device_code"]
+        .as_str()
+        .ok_or("GitHub did not return a device code")?
+        .to_owned();
+    let interval = Duration::from_secs(prompt.interval.max(1));
+    let now = Instant::now();
+    *FLOW.lock().map_err(err)? = Some(DeviceFlow {
+        client_id: id.clone(),
+        device_code,
+        expires: now + Duration::from_secs(prompt.expires_in),
+        next_poll: now + interval,
+        interval,
+    });
+    let path = state_dir()?;
+    fs::create_dir_all(&path).map_err(err)?;
+    fs::write(path.join("oauth-client-id"), id).map_err(err)?;
+    Ok(prompt)
+}
+pub fn poll() -> Result<Poll> {
+    let mut guard = FLOW.lock().map_err(err)?;
+    let Some(flow) = guard.as_mut() else {
+        return Ok(Poll::Expired);
+    };
+    let now = Instant::now();
+    if now >= flow.expires {
+        *guard = None;
+        return Ok(Poll::Expired);
+    }
+    if now < flow.next_poll {
+        return Ok(Poll::Pending {
+            interval: flow.next_poll.duration_since(now).as_secs().max(1),
+        });
+    }
+    let data = oauth_post(
+        "oauth/access_token",
+        &[
+            ("client_id", &flow.client_id),
+            ("device_code", &flow.device_code),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ],
+    )?;
+    if let Some(token) = data["access_token"].as_str() {
+        let login = request(Method::GET, "user", token)?["login"]
+            .as_str()
+            .ok_or("GitHub did not return an account")?
+            .to_owned();
+        let credentials = Credentials::from_response(&data, flow.client_id.clone())?;
+        let persistent = credentials.persist();
+        *SESSION_TOKEN.lock().map_err(err)? = Some(credentials);
+        *guard = None;
+        return Ok(Poll::Connected { login, persistent });
+    }
+    match data["error"].as_str() {
+        Some("authorization_pending") => {}
+        Some("slow_down") => flow.interval += Duration::from_secs(5),
+        Some("expired_token" | "access_denied") => {
+            *guard = None;
+            return Ok(Poll::Expired);
+        }
+        Some(error) => return Err(format!("GitHub authorization failed: {error}")),
+        None => return Err("Unexpected GitHub authorization response".into()),
+    }
+    flow.next_poll = Instant::now() + flow.interval;
+    Ok(Poll::Pending {
+        interval: flow.interval.as_secs(),
+    })
+}
+pub fn cancel() -> Result<()> {
+    *FLOW.lock().map_err(err)? = None;
+    Ok(())
+}
+pub fn sign_out() -> Result<()> {
+    cancel()?;
+    *SESSION_TOKEN.lock().map_err(err)? = None;
+    match credential()?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(err(e)),
+    }
+}
+
+#[cfg(test)]
+pub fn set_test_token() {
+    if let Ok(token) = std::env::var("RUNNERDECK_TEST_TOKEN") {
+        *SESSION_TOKEN.lock().unwrap() = Some(Credentials {
+            access_token: token,
+            refresh_token: None,
+            expires_at: None,
+            client_id: String::new(),
+        });
+    }
+}

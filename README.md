@@ -1,46 +1,52 @@
 # RunnerDeck
 
-A macOS desktop manager for repository-level GitHub Actions self-hosted runners. RunnerDeck uses Tauri, Rust, React and xterm.js.
+A desktop manager for repository-level GitHub Actions self-hosted runners on macOS, Windows and Linux. RunnerDeck uses Tauri, Rust, React and xterm.js.
 
-## Run on macOS
+## Build locally
 
-Install [GitHub CLI](https://cli.github.com/), Node.js 22 or newer, Rust via rustup and the Xcode command-line tools. Authenticate GitHub CLI as a user with administrator access to the repositories you intend to manage. A classic personal access token needs repository access (`repo` for private repositories). Fine-grained credentials need repository Actions administration access. RunnerDeck uses the existing GitHub CLI authentication and does not store your GitHub token.
+Install Node.js 22 or newer and Rust via rustup. Platform prerequisites are listed in the [Tauri installation guide](https://v2.tauri.app/start/prerequisites/).
+
+- **macOS:** Xcode command-line tools (`xcode-select --install`).
+- **Windows:** Visual Studio C++ Build Tools and Microsoft Edge WebView2.
+- **Linux:** on Debian or Ubuntu, install `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libdbus-1-dev libxdo-dev` and the distribution's compiler tools. Runner service mode uses systemd. A Secret Service-compatible desktop keyring keeps GitHub sessions across restarts.
 
 ```sh
-brew install gh node rustup
-# Only if you have not authenticated already:
-gh auth login
-xcode-select --install
-
 npm ci
 npm run tauri dev
 ```
 
-To build and install the native application locally:
+Build a native installable bundle on the target platform:
 
 ```sh
-npm run tauri build -- --bundles app
-codesign --force --sign - --timestamp=none src-tauri/target/release/bundle/macos/RunnerDeck.app
-open src-tauri/target/release/bundle/macos/RunnerDeck.app
+npm run tauri build
 ```
+
+For a local macOS application bundle specifically, run `npm run tauri build -- --bundles app` and open `src-tauri/target/release/bundle/macos/RunnerDeck.app`. For unsigned local development builds, `codesign --force --sign - --timestamp=none src-tauri/target/release/bundle/macos/RunnerDeck.app` creates an ad-hoc signature.
+
+## GitHub sign-in
+
+Click **Sign in with GitHub**, continue to request a device code, and open GitHub in your browser. Enter the displayed code and authorize the app. RunnerDeck uses the OAuth Device Flow and the direct GitHub REST API. The app requests the `repo` scope to administer repository-level runners and read private releases. Tokens stay in the system credential store (Keychain, Windows Credential Manager or Secret Service) and are never passed to the webview. If the credential store is unavailable, the session remains in memory and must be reauthorized after the app quits. You can sign out in Settings.
+
+The public OAuth Client ID is in `src-tauri/oauth-client-id.txt`. The OAuth app must have Device Flow enabled. Device Flow does not require a client secret in the desktop application.
 
 ## Runner management
 
-- Register a repository using `owner/repo`, choose a unique runner name, add optional labels, and optionally install a macOS service. RunnerDeck downloads and checksum-verifies the official binary for your Mac's architecture.
-- Your runners are grouped by GitHub repository. Each installation is located at `~/runners/owner/repo/runner-name`, allowing multiple runners per repository and avoiding collisions across repository owners.
-- Start or stop a runner using the dashboard. Foreground runners run in the background of your desktop without an external Terminal window. Their stdout and stderr are captured to `runnerdeck.log`. They can continue running if the app quits and reconnect when RunnerDeck reopens.
-- Service mode uses the official runner's `svc.sh` and macOS LaunchAgent. Switch modes while stopped or running. A runner that was running is restarted in its new mode. Changing modes stops any active job, so switch when idle.
-- The integrated terminal follows foreground output and the service's stdout/stderr under `~/Library/Logs/actions.runner.*`. The completed job counter persists across restarts and mode changes, and counts all job outcomes reported in the runner's output. GitHub Actions workflow step logs remain available in GitHub's job view.
+- Register a repository using `owner/repo`, choose a unique runner name, add optional labels, and optionally install a native service. RunnerDeck downloads and checksum-verifies the official GitHub runner package for your OS and CPU architecture.
+- Runners are grouped by repository. Each installation lives at `~/runners/owner/repo/runner-name` on macOS/Linux or `%USERPROFILE%\runners\owner\repo\runner-name` on Windows, supporting multiple runners per repository and avoiding collisions across owners.
+- Start or stop a runner using the dashboard. Foreground runners have no external Terminal window. Their stdout and stderr are captured to `runnerdeck.log`. They can continue running if the app quits and reconnect when RunnerDeck reopens.
+- On macOS, the official `svc.sh` installs a LaunchAgent. On Linux, RunnerDeck installs a systemd user service invoking the official `runsvc.sh`, starting at user login. On Windows the app uses the official runner's `config.cmd --runasservice`; Windows requires running RunnerDeck as Administrator for service configuration or mode changes, and service accounts may need additional permissions for jobs.
+- Switch modes while stopped or running. A running runner restarts in its new mode. On Windows the runner registration must be removed and recreated to switch the official service setting, according to GitHub's runner lifecycle. Changing mode stops any active job, so switch when idle.
+- The integrated terminal follows foreground output and native service logs. macOS uses LaunchAgent log files. Linux uses service stdout/stderr and the per-runner listener diagnostics. Windows uses per-runner listener diagnostics for Windows Services (console output from the native service is also available in the Application event log). The completed job counter persists across restarts and switches, counting all job outcomes reported by the runner. GitHub Actions workflow step logs remain available in GitHub's job view.
 - Existing standard GitHub runners under the same `owner/repo/runner-name` directory layout are discovered when their repository URL and runner name match the directory. Stop externally launched foreground runners before adopting them.
-- Destroy stops and unregisters your runner and deletes its local runner installation and jobs workspace after confirmation. Service logs are retained by macOS until removed separately.
+- Destroy stops and unregisters the runner and deletes its local installation and jobs workspace after confirmation. OS-level service logs may be retained.
 
 ## Release channels
 
-Feature branches merged into `main` publish a development prerelease with a version such as `v0.1.1-dev.12`. CI builds native Apple Silicon and Intel macOS application archives. Use Conventional Commit PR titles (e.g. `feat: add runner import`, `fix: preserve logs`) so Release Please can track version bumps and generate the changelog.
+Feature branches merged into `main` publish a development prerelease with a version such as `v0.1.1-dev.12`. CI generates native Apple Silicon and Intel macOS archives, a Windows x64 NSIS installer, and Linux x64 Debian/AppImage packages. Use Conventional Commit PR titles (`feat: add runner import`, `fix: preserve logs`) so Release Please can determine the next stable version and changelog.
 
-Release Please maintains its production release branch and pull request (`release-please--branches--main`, with a component suffix if applicable). Merge that release PR into `main` to publish a production release. Release Please calculates the stable version and changelog from the accumulated conventional commits. The release workflow publishes the stable draft only after both application builds succeed.
+Release Please maintains its production release branch and pull request (`release-please--branches--main`, with a component suffix if applicable). Merge that release PR into `main` to publish a production release. The release workflow publishes the stable draft only after all application builds succeed.
 
-The app defaults to production updates. In Settings, enable **Developer releases** to include prereleases. Check for updates and open the selected release's download page. Download the archive corresponding to your Mac, unzip it, and move the app to Applications. GitHub authentication is required to access this private repository. Releases currently use local/ad-hoc signing and are not notarized for general distribution.
+The app defaults to production updates. In Settings, enable **Developer releases** to include prereleases. Check for updates and open the selected release's download page. Choose the package for your platform. GitHub authentication is required to access this private repository. Current macOS packages are ad-hoc signed and not notarized, and Windows installers are unsigned.
 
 ## Development verification
 
@@ -49,10 +55,8 @@ npm run build
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-To explicitly run the live smoke test against an admin-accessible repository, with a signed-in GitHub CLI, on a macOS desktop session:
+Run the opt-in real runner lifecycle test against an administrator-accessible test repository after signing in with RunnerDeck. On Windows, run the test elevated for service checks. The test creates a uniquely named temporary runner, tests foreground and service operation, and removes the runner afterward.
 
 ```sh
 RUNNERDECK_TEST_REPO=owner/repo cargo test --manifest-path src-tauri/Cargo.toml live_runner_lifecycle -- --ignored --nocapture
 ```
-
-This creates a uniquely named temporary runner, tests foreground and service operation, and removes that runner afterward.
