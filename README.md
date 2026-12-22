@@ -20,6 +20,7 @@ To build and install the native application locally:
 
 ```sh
 npm run tauri build -- --bundles app
+codesign --force --sign - --timestamp=none src-tauri/target/release/bundle/macos/RunnerDeck.app
 open src-tauri/target/release/bundle/macos/RunnerDeck.app
 ```
 
