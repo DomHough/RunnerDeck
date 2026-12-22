@@ -1,15 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod github;
+mod platform;
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env, fs,
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::{
-        fs::{MetadataExt, PermissionsExt},
-        process::CommandExt,
-    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Mutex,
@@ -84,15 +84,15 @@ struct Update {
 }
 
 fn home() -> Result<PathBuf> {
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or("HOME is unavailable".into())
+    dirs::home_dir().ok_or("User home directory is unavailable".into())
 }
 fn root() -> Result<PathBuf> {
     Ok(home()?.join("runners"))
 }
 fn state_dir() -> Result<PathBuf> {
-    Ok(home()?.join("Library/Application Support/dev.runnerdeck.app"))
+    Ok(dirs::data_dir()
+        .ok_or("User data directory is unavailable")?
+        .join("dev.runnerdeck.app"))
 }
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -157,8 +157,7 @@ fn write_json<T: Serialize>(p: &Path, value: &T) -> Result<()> {
         .write(true)
         .open(&temporary)
         .map_err(err)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(err)?;
+    platform::restrict(&temporary, 0o600)?;
     file.write_all(&serde_json::to_vec_pretty(value).map_err(err)?)
         .map_err(err)?;
     file.sync_all().map_err(err)?;
@@ -166,15 +165,19 @@ fn write_json<T: Serialize>(p: &Path, value: &T) -> Result<()> {
 }
 fn command(program: &str) -> Command {
     let mut cmd = Command::new(program);
-    let old = env::var("PATH").unwrap_or_default();
-    let user_bin = home().unwrap_or_default().join(".local/bin");
-    cmd.env(
-        "PATH",
-        format!(
-            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:{}:{old}",
-            user_bin.display()
-        ),
-    );
+    #[cfg(target_os = "macos")]
+    {
+        let old = env::var("PATH").unwrap_or_default();
+        let user_bin = home().unwrap_or_default().join(".local/bin");
+        cmd.env(
+            "PATH",
+            format!(
+                "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:{}:{old}",
+                user_bin.display()
+            ),
+        );
+    }
+    platform::configure_command(&mut cmd);
     cmd
 }
 fn checked(cmd: &mut Command, label: &str) -> Result<String> {
@@ -187,16 +190,17 @@ fn checked(cmd: &mut Command, label: &str) -> Result<String> {
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
-fn gh(args: &[&str]) -> Result<String> {
-    checked(command("gh").args(args), "GitHub CLI")
-}
 fn token(repo: &str, kind: &str) -> Result<String> {
-    let endpoint = format!("repos/{repo}/actions/runners/{kind}-token");
-    gh(&["api", "--method", "POST", &endpoint, "--jq", ".token"]).map(|s| s.trim().to_owned())
+    github::api(
+        Method::POST,
+        &format!("repos/{repo}/actions/runners/{kind}-token"),
+    )?["token"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or("GitHub did not return a runner registration token".into())
 }
 fn script(dir: &Path, name: &str, args: &[&str], secret: Option<&str>) -> Result<String> {
-    let output = command("/bin/bash")
-        .arg(dir.join(name))
+    let output = platform::script_command(dir, name)
         .args(args)
         .current_dir(dir)
         .output()
@@ -224,61 +228,51 @@ fn script(dir: &Path, name: &str, args: &[&str], secret: Option<&str>) -> Result
         Err(format!("{name} failed: {}", message.trim()))
     }
 }
-fn service_label(dir: &Path) -> Option<String> {
-    let value = fs::read_to_string(dir.join(".service")).ok()?;
-    let path = PathBuf::from(value.trim());
-    path.file_stem()
-        .and_then(|v| v.to_str())
-        .filter(|v| v.starts_with("actions.runner.") && safe_part(v))
-        .map(str::to_owned)
-}
-fn service_running(dir: &Path) -> bool {
-    service_label(dir).is_some_and(|label| {
-        command("launchctl")
-            .args(["list", &label])
-            .output()
-            .is_ok_and(|output| output.status.success())
-    })
-}
-fn pid_matches(dir: &Path, pid: u32) -> bool {
-    if unsafe { libc::kill(pid as i32, 0) } != 0 {
-        return false;
-    }
-    let Ok(output) = command("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
-        .output()
-    else {
-        return false;
-    };
-    output.status.success()
-        && String::from_utf8_lossy(&output.stdout)
-            .contains(&dir.join("run.sh").to_string_lossy().to_string())
-}
+use platform::{pid_matches, service_label, service_running};
 fn foreground_running(dir: &Path, runner: &Runner) -> bool {
     runner.pid.is_some_and(|pid| pid_matches(dir, pid))
 }
 fn log_paths(dir: &Path) -> BTreeMap<String, PathBuf> {
     let mut paths = BTreeMap::from([("runner".into(), dir.join(OUTPUT))]);
-    // The launch agent keeps its own stdout and stderr even after uninstalling.
-    let labels = fs::read_to_string(dir.join(".runnerdeck-services")).unwrap_or_default();
-    let current = service_label(dir).unwrap_or_default();
-    if let Ok(home) = home() {
-        for label in labels.lines().chain(std::iter::once(current.as_str())) {
-            if !label.starts_with("actions.runner.") || !safe_part(label) {
-                continue;
+    #[cfg(target_os = "macos")]
+    {
+        let labels = fs::read_to_string(dir.join(".runnerdeck-services")).unwrap_or_default();
+        let current = service_label(dir).unwrap_or_default();
+        if let Ok(home) = home() {
+            for label in labels.lines().chain(std::iter::once(current.as_str())) {
+                if !label.starts_with("actions.runner.") || !safe_part(label) {
+                    continue;
+                }
+                for stream in ["stdout", "stderr"] {
+                    paths.insert(
+                        format!("{label}/{stream}"),
+                        home.join("Library/Logs")
+                            .join(label)
+                            .join(format!("{stream}.log")),
+                    );
+                }
             }
-            for stream in ["stdout", "stderr"] {
-                paths.insert(
-                    format!("{label}/{stream}"),
-                    home.join("Library/Logs")
-                        .join(label)
-                        .join(format!("{stream}.log")),
-                );
+        }
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        paths.insert("service".into(), dir.join("runnerdeck-service.log"));
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        // The per-runner listener diagnostics include job completion events and service activity.
+        if let Ok(entries) = fs::read_dir(dir.join("_diag")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("Runner_") && name.ends_with(".log") {
+                    paths.insert(format!("diag/{name}"), entry.path());
+                }
             }
         }
     }
     paths
 }
+#[cfg(not(windows))]
 fn remember_service(dir: &Path) -> Result<()> {
     if let Some(label) = service_label(dir) {
         let path = dir.join(".runnerdeck-services");
@@ -301,9 +295,9 @@ fn count_jobs(dir: &Path, runner: &mut Runner) -> Result<()> {
             continue;
         };
         let metadata = file.metadata().map_err(err)?;
-        let count = runner.counts.entry(key).or_default();
-        if count.inode != metadata.ino() || count.offset > metadata.len() {
-            count.inode = metadata.ino();
+        let count = runner.counts.entry(key.clone()).or_default();
+        if count.inode != platform::file_identity(&metadata) || count.offset > metadata.len() {
+            count.inode = platform::file_identity(&metadata);
             count.offset = 0;
             count.pending.clear();
         }
@@ -317,7 +311,15 @@ fn count_jobs(dir: &Path, runner: &mut Runner) -> Result<()> {
         if let Some(end) = count.pending.rfind('\n') {
             count.jobs += count.pending[..end]
                 .lines()
-                .filter(|line| line.contains(": Job ") && line.contains(" completed with result: "))
+                .filter(|line| {
+                    if cfg!(any(windows, target_os = "linux")) {
+                        key.starts_with("diag/")
+                            && line.contains("finish job request for job ")
+                            && line.contains(" with result: ")
+                    } else {
+                        line.contains(": Job ") && line.contains(" completed with result: ")
+                    }
+                })
                 .count() as u64;
             count.pending = count.pending[end + 1..].to_owned();
         }
@@ -423,7 +425,7 @@ fn start(dir: &Path, runner: &mut Runner) -> Result<()> {
     }
     if dir.join(".service").is_file() {
         if !service_running(dir) {
-            script(dir, "svc.sh", &["start"], None)?;
+            platform::service_action(dir, "start")?;
         }
     } else if !foreground_running(dir, runner) {
         let log = fs::OpenOptions::new()
@@ -431,14 +433,11 @@ fn start(dir: &Path, runner: &mut Runner) -> Result<()> {
             .append(true)
             .open(dir.join(OUTPUT))
             .map_err(err)?;
-        let child = command("/bin/bash")
-            .arg(dir.join("run.sh"))
+        let child = platform::foreground_command(dir)
             .current_dir(dir)
-            .env("RUNNER_MANUALLY_TRAP_SIG", "1")
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(err)?)
             .stderr(log)
-            .process_group(0)
             .spawn()
             .map_err(err)?;
         runner.pid = Some(child.id());
@@ -451,13 +450,13 @@ fn start(dir: &Path, runner: &mut Runner) -> Result<()> {
     Ok(())
 }
 fn stop(dir: &Path, runner: &mut Runner) -> Result<()> {
-    if service_running(dir) {
-        script(dir, "svc.sh", &["stop"], None)?;
+    if service_running(dir) || (cfg!(windows) && dir.join(".service").is_file()) {
+        #[cfg(windows)]
+        let _ = platform::sync_windows_service_events(dir);
+        platform::service_action(dir, "stop")?;
     }
     if let Some(pid) = runner.pid.filter(|pid| pid_matches(dir, *pid)) {
-        if unsafe { libc::kill(pid as i32, libc::SIGTERM) } != 0 {
-            return Err("Could not signal runner".into());
-        }
+        platform::signal_stop(pid)?;
         for _ in 0..100 {
             if !pid_matches(dir, pid) {
                 break;
@@ -471,28 +470,137 @@ fn stop(dir: &Path, runner: &mut Runner) -> Result<()> {
     runner.pid = None;
     save(dir, runner)
 }
+fn configure_runner(dir: &Path, runner: &Runner, service: bool) -> Result<()> {
+    let registration = token(&runner.repo, "registration")?;
+    let repo_url = format!("https://github.com/{}", runner.repo);
+    let mut args = vec![
+        "--unattended",
+        "--url",
+        &repo_url,
+        "--token",
+        &registration,
+        "--name",
+        &runner.name,
+        "--work",
+        "_work",
+    ];
+    if !runner.labels.is_empty() {
+        args.extend(["--labels", &runner.labels]);
+    }
+    if cfg!(windows) && service {
+        args.push("--runasservice");
+    }
+    script(dir, "config.sh", &args, Some(&registration))?;
+    Ok(())
+}
+fn unregister_runner(dir: &Path, runner: &Runner) -> Result<()> {
+    let removal = token(&runner.repo, "remove")?;
+    script(
+        dir,
+        "config.sh",
+        &["remove", "--token", &removal],
+        Some(&removal),
+    )?;
+    Ok(())
+}
 fn set_service(dir: &Path, runner: &mut Runner, enable: bool) -> Result<()> {
     let installed = dir.join(".service").is_file();
     if installed == enable {
         return Ok(());
     }
+    if !dir.join(".runner").exists() {
+        return Err("Runner is not configured".into());
+    }
+    #[cfg(windows)]
+    platform::require_admin()?;
     let was_running = service_running(dir) || foreground_running(dir, runner);
     stop(dir, runner)?;
-    if enable {
-        script(dir, "svc.sh", &["install"], None)?;
-        remember_service(dir)?;
-    } else {
-        remember_service(dir)?;
-        script(dir, "svc.sh", &["uninstall"], None)?;
-        if dir.join(".service").exists() {
-            return Err("Service uninstall did not finish".into());
+    #[cfg(windows)]
+    {
+        // GitHub's Windows service choice is made by config.cmd, so reconfigure the existing installation.
+        unregister_runner(dir, runner)?;
+        if let Err(error) = configure_runner(dir, runner, enable) {
+            let restoration = configure_runner(dir, runner, installed);
+            if restoration.is_ok() && was_running {
+                let _ = start(dir, runner);
+            }
+            return Err(format!(
+                "Could not change runner mode: {error}. Previous mode recovery: {}",
+                if restoration.is_ok() {
+                    "restored"
+                } else {
+                    "failed"
+                }
+            ));
+        }
+        if was_running {
+            start(dir, runner)?;
+        } else if service_running(dir) {
+            platform::service_action(dir, "stop")?;
         }
     }
-    if was_running {
-        start(dir, runner)?;
+    #[cfg(not(windows))]
+    {
+        if enable {
+            platform::service_action(dir, "install")?;
+            remember_service(dir)?;
+        } else {
+            remember_service(dir)?;
+            platform::service_action(dir, "uninstall")?;
+            if dir.join(".service").exists() {
+                return Err("Service uninstall did not finish".into());
+            }
+        }
+        if was_running {
+            start(dir, runner)?;
+        }
     }
     count_jobs(dir, runner)?;
     save(dir, runner)
+}
+fn download_archive(url: &str, checksum: &str, dir: &Path) -> Result<()> {
+    let archive = dir.join(if cfg!(windows) {
+        "runner.zip"
+    } else {
+        "runner.tar.gz"
+    });
+    let mut response = reqwest::blocking::Client::builder()
+        .user_agent("RunnerDeck")
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(err)?
+        .get(url)
+        .send()
+        .map_err(err)?
+        .error_for_status()
+        .map_err(err)?;
+    let mut file = fs::File::create(&archive).map_err(err)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let size = response.read(&mut buffer).map_err(err)?;
+        if size == 0 {
+            break;
+        }
+        file.write_all(&buffer[..size]).map_err(err)?;
+        hash.update(&buffer[..size]);
+    }
+    drop(file);
+    if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(checksum) {
+        return Err("Runner archive checksum mismatch".into());
+    }
+    let file = fs::File::open(&archive).map_err(err)?;
+    if cfg!(windows) {
+        zip::ZipArchive::new(file)
+            .map_err(err)?
+            .extract(dir)
+            .map_err(err)?;
+    } else {
+        tar::Archive::new(flate2::read::GzDecoder::new(file))
+            .unpack(dir)
+            .map_err(err)?;
+    }
+    fs::remove_file(archive).map_err(err)
 }
 fn register(input: Registration) -> Result<RunnerView> {
     let repo = input.repo.trim().to_owned();
@@ -504,19 +612,38 @@ fn register(input: Registration) -> Result<RunnerView> {
             "A folder already exists for this runner. Pick a different runner name.".into(),
         );
     }
-    let downloads: Vec<Value> = serde_json::from_str(&gh(&[
-        "api",
+    if !input
+        .labels
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | ' ' | '-' | '_' | '.'))
+    {
+        return Err(
+            "Labels may contain letters, numbers, spaces, commas, dashes, underscores and periods"
+                .into(),
+        );
+    }
+    #[cfg(windows)]
+    if input.service {
+        platform::require_admin()?;
+    }
+    let downloads = github::api(
+        Method::GET,
         &format!("repos/{repo}/actions/runners/downloads"),
-    ])?)
-    .map_err(err)?;
-    let arch = if env::consts::ARCH == "aarch64" {
-        "arm64"
-    } else {
-        "x64"
+    )?;
+    let downloads = downloads
+        .as_array()
+        .ok_or("GitHub runner downloads response invalid")?;
+    let arch = match env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        "x86" => "x86",
+        "arm" => "arm",
+        _ => return Err("Unsupported CPU architecture".into()),
     };
+    let os = platform::runner_os();
     let (url, checksum) = if let Some(download) = downloads
         .iter()
-        .find(|item| item["os"] == "osx" && item["architecture"] == arch)
+        .find(|item| item["os"] == os && item["architecture"] == arch)
     {
         (
             download["download_url"]
@@ -529,22 +656,19 @@ fn register(input: Registration) -> Result<RunnerView> {
                 .to_owned(),
         )
     } else {
-        // Newly created repositories can return an empty download list.
-        let release: Value =
-            serde_json::from_str(&gh(&["api", "repos/actions/runner/releases/latest"])?)
-                .map_err(err)?;
-        let prefix = format!("actions-runner-osx-{arch}-");
-        let assets = release["assets"]
+        let release = github::api(Method::GET, "repos/actions/runner/releases/latest")?;
+        let prefix = format!("actions-runner-{os}-{arch}-");
+        let extension = if cfg!(windows) { ".zip" } else { ".tar.gz" };
+        let asset = release["assets"]
             .as_array()
-            .ok_or("Runner release has no assets")?;
-        let asset = assets
+            .ok_or("Runner release has no assets")?
             .iter()
             .find(|asset| {
                 asset["name"]
                     .as_str()
-                    .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".tar.gz"))
+                    .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(extension))
             })
-            .ok_or("GitHub did not provide a compatible macOS runner")?;
+            .ok_or("GitHub did not provide a compatible runner for this platform")?;
         (
             asset["browser_download_url"]
                 .as_str()
@@ -565,7 +689,7 @@ fn register(input: Registration) -> Result<RunnerView> {
     }
     fs::create_dir_all(dir.parent().unwrap()).map_err(err)?;
     fs::create_dir(&dir).map_err(err)?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(err)?;
+    platform::restrict(&dir, 0o700)?;
     let mut runner = Runner {
         repo,
         name,
@@ -574,56 +698,10 @@ fn register(input: Registration) -> Result<RunnerView> {
         counts: BTreeMap::new(),
     };
     let result = (|| {
-        let archive = dir.join("runner.tar.gz");
-        checked(
-            command("curl")
-                .args([
-                    "--fail",
-                    "--location",
-                    "--silent",
-                    "--show-error",
-                    "--output",
-                ])
-                .arg(&archive)
-                .arg(&url),
-            "Runner download",
-        )?;
-        let actual = checked(
-            command("shasum").args(["-a", "256"]).arg(&archive),
-            "Checksum",
-        )?;
-        if actual
-            .split_whitespace()
-            .next()
-            .map(|s| s.eq_ignore_ascii_case(&checksum))
-            != Some(true)
-        {
-            return Err("Runner archive checksum mismatch".into());
-        }
-        checked(
-            command("tar").arg("-xzf").arg(&archive).arg("-C").arg(&dir),
-            "Runner extraction",
-        )?;
-        fs::remove_file(&archive).map_err(err)?;
+        download_archive(&url, &checksum, &dir)?;
         save(&dir, &runner)?;
-        let registration = token(&runner.repo, "registration")?;
-        let repo_url = format!("https://github.com/{}", runner.repo);
-        let mut args = vec![
-            "--unattended",
-            "--url",
-            &repo_url,
-            "--token",
-            &registration,
-            "--name",
-            &runner.name,
-            "--work",
-            "_work",
-        ];
-        if !runner.labels.is_empty() {
-            args.extend(["--labels", &runner.labels]);
-        }
-        script(&dir, "config.sh", &args, Some(&registration))?;
-        if input.service {
+        configure_runner(&dir, &runner, input.service)?;
+        if input.service && !cfg!(windows) {
             set_service(&dir, &mut runner, true)?;
         }
         view(&dir, runner.clone())
@@ -642,18 +720,17 @@ fn change(id: &str, action: &str) -> Result<()> {
         "service" => set_service(&dir, &mut runner, true),
         "foreground" => set_service(&dir, &mut runner, false),
         "destroy" => {
+            #[cfg(windows)]
+            if dir.join(".service").is_file() {
+                platform::require_admin()?;
+            }
             stop(&dir, &mut runner)?;
+            #[cfg(not(windows))]
             if dir.join(".service").is_file() {
                 set_service(&dir, &mut runner, false)?;
             }
             if dir.join(".runner").is_file() {
-                let removal = token(&runner.repo, "remove")?;
-                script(
-                    &dir,
-                    "config.sh",
-                    &["remove", "--token", &removal],
-                    Some(&removal),
-                )?;
+                unregister_runner(&dir, &runner)?;
             }
             fs::remove_dir_all(&dir).map_err(err)
         }
@@ -663,6 +740,10 @@ fn change(id: &str, action: &str) -> Result<()> {
 fn read_logs(id: &str, offsets: BTreeMap<String, u64>) -> Result<Vec<LogChunk>> {
     let dir = parse_id(id)?;
     load(&dir)?;
+    #[cfg(windows)]
+    if service_running(&dir) {
+        let _ = platform::sync_windows_service_events(&dir);
+    }
     let mut chunks = Vec::new();
     for (source, path) in log_paths(&dir) {
         let Ok(mut file) = fs::File::open(path) else {
@@ -696,15 +777,32 @@ fn settings() -> Result<Settings> {
     }
 }
 fn check_update(dev: bool) -> Result<Option<Update>> {
-    let releases: Vec<Value> = serde_json::from_str(&gh(&[
-        "api",
+    let releases = github::api(
+        Method::GET,
         &format!("repos/{RELEASE_REPO}/releases?per_page=100"),
-    ])?)
-    .map_err(err)?;
+    )?;
+    let releases = releases.as_array().ok_or("Invalid releases response")?;
     let current = semver::Version::parse(&app_version()).map_err(err)?;
+    let compatible = |release: &Value| {
+        release["assets"].as_array().is_some_and(|assets| {
+            assets.iter().any(|asset| {
+                let name = asset["name"].as_str().unwrap_or_default();
+                match (env::consts::OS, env::consts::ARCH) {
+                    ("macos", "aarch64") => name == "RunnerDeck-arm64.zip",
+                    ("macos", "x86_64") => name == "RunnerDeck-x64.zip",
+                    ("windows", "x86_64") => name == "RunnerDeck-windows-x64-setup.exe",
+                    ("linux", "x86_64") => matches!(
+                        name,
+                        "RunnerDeck-linux-x64.deb" | "RunnerDeck-linux-x64.AppImage"
+                    ),
+                    _ => false,
+                }
+            })
+        })
+    };
     let latest = releases
         .iter()
-        .filter(|r| r["draft"] != true && (dev || r["prerelease"] != true))
+        .filter(|r| r["draft"] != true && (dev || r["prerelease"] != true) && compatible(r))
         .filter_map(|r| {
             let version =
                 semver::Version::parse(r["tag_name"].as_str()?.trim_start_matches('v')).ok()?;
@@ -746,7 +844,9 @@ async fn logs(id: String, offsets: BTreeMap<String, u64>) -> Result<Vec<LogChunk
 }
 #[tauri::command]
 async fn auth_status() -> Result<String> {
-    background(|| gh(&["api", "user", "--jq", ".login"]).map(|s| s.trim().to_owned())).await
+    tauri::async_runtime::spawn_blocking(github::login)
+        .await
+        .map_err(err)?
 }
 #[tauri::command]
 async fn get_settings() -> Result<Settings> {
@@ -763,7 +863,9 @@ async fn set_settings(dev_releases: bool) -> Result<Settings> {
 }
 #[tauri::command]
 async fn update_status(dev: bool) -> Result<Option<Update>> {
-    background(move || check_update(dev)).await
+    tauri::async_runtime::spawn_blocking(move || check_update(dev))
+        .await
+        .map_err(err)?
 }
 #[tauri::command]
 fn app_version() -> String {
@@ -779,7 +881,43 @@ fn open_release(url: String) -> Result<()> {
     if !url.starts_with("https://github.com/DomHough/RunnerDeck/releases/") {
         return Err("Invalid release URL".into());
     }
-    checked(command("open").arg(url), "Open release").map(|_| ())
+    platform::open_url(&url)
+}
+#[tauri::command]
+fn oauth_client_id() -> String {
+    github::configured_client_id()
+}
+#[tauri::command]
+async fn begin_sign_in(client_id: Option<String>) -> Result<github::DevicePrompt> {
+    tauri::async_runtime::spawn_blocking(move || github::begin(client_id))
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+async fn poll_sign_in() -> Result<github::Poll> {
+    tauri::async_runtime::spawn_blocking(github::poll)
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+async fn cancel_sign_in() -> Result<()> {
+    tauri::async_runtime::spawn_blocking(github::cancel)
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+async fn sign_out() -> Result<()> {
+    tauri::async_runtime::spawn_blocking(github::sign_out)
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+fn open_device_login() -> Result<()> {
+    platform::open_url("https://github.com/login/device")
+}
+#[tauri::command]
+fn platform_name() -> String {
+    env::consts::OS.into()
 }
 fn main() {
     tauri::Builder::default()
@@ -793,7 +931,14 @@ fn main() {
             set_settings,
             update_status,
             app_version,
-            open_release
+            open_release,
+            oauth_client_id,
+            begin_sign_in,
+            poll_sign_in,
+            cancel_sign_in,
+            sign_out,
+            open_device_login,
+            platform_name
         ])
         .run(tauri::generate_context!())
         .expect("RunnerDeck failed to start");
@@ -807,8 +952,19 @@ mod tests {
     fn count_completed_jobs_once_across_partial_reads() {
         let dir = env::temp_dir().join(format!("runnerdeck-count-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let file = dir.join(OUTPUT);
-        fs::write(&file, "2026-12-22 01:00:00Z: Running job: test\n2026-12-22 01:00:01Z: Job test completed with result: Suc").unwrap();
+        let diag = cfg!(any(windows, target_os = "linux"));
+        let file = if diag {
+            fs::create_dir_all(dir.join("_diag")).unwrap();
+            dir.join("_diag/Runner_test.log")
+        } else {
+            dir.join(OUTPUT)
+        };
+        let first = if diag {
+            "finish job request for job abc with result: Suc"
+        } else {
+            "2026-12-22 01:00:01Z: Job test completed with result: Suc"
+        };
+        fs::write(&file, first).unwrap();
         let mut runner = Runner {
             repo: "owner/repo".into(),
             name: "test".into(),
@@ -822,7 +978,12 @@ mod tests {
             .append(true)
             .open(&file)
             .unwrap()
-            .write_all(b"ceeded\n2026-12-22 01:01:00Z: Job other completed with result: Failed\n")
+            .write_all(if diag {
+                b"ceeded\nfinish job request for job def with result: Failed\n".as_slice()
+            } else {
+                b"ceeded\n2026-12-22 01:01:00Z: Job other completed with result: Failed\n"
+                    .as_slice()
+            })
             .unwrap();
         count_jobs(&dir, &mut runner).unwrap();
         count_jobs(&dir, &mut runner).unwrap();
@@ -838,10 +999,11 @@ mod tests {
         assert!(location("owner/repo", "mac-arm64").is_ok());
     }
 
-    // Opt in only from a Mac signed into a GitHub account that administers the test repository.
+    // Opt in locally with credentials that administer the explicitly selected test repository.
     #[test]
     #[ignore]
     fn live_runner_lifecycle() {
+        github::set_test_token();
         let repo = env::var("RUNNERDECK_TEST_REPO").expect("set RUNNERDECK_TEST_REPO");
         let name = format!("runnerdeck-smoke-{}", std::process::id());
         let dir = location(&repo, &name).unwrap();

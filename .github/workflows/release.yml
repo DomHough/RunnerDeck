@@ -61,11 +61,25 @@ jobs:
       matrix:
         include:
           - runner: macos-15
+            platform: macos
             arch: arm64
             target: aarch64-apple-darwin
+            bundles: app
           - runner: macos-15-intel
+            platform: macos
             arch: x64
             target: x86_64-apple-darwin
+            bundles: app
+          - runner: windows-2025
+            platform: windows
+            arch: x64
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+          - runner: ubuntu-24.04
+            platform: linux
+            arch: x64
+            target: x86_64-unknown-linux-gnu
+            bundles: deb,appimage
     runs-on: ${{ matrix.runner }}
     env:
       RUNNERDECK_RELEASE_VERSION: ${{ needs.prepare.outputs.tag }}
@@ -77,19 +91,35 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libdbus-1-dev libxdo-dev
       - run: npm ci
       - name: Build native application
+        shell: bash
         run: |
           export RUNNERDECK_RELEASE_VERSION="${RUNNERDECK_RELEASE_VERSION#v}"
           rustup target add '${{ matrix.target }}'
-          npm run tauri build -- --target '${{ matrix.target }}' --bundles app
-          codesign --force --sign - --timestamp=none 'src-tauri/target/${{ matrix.target }}/release/bundle/macos/RunnerDeck.app'
-          codesign --verify --deep --strict 'src-tauri/target/${{ matrix.target }}/release/bundle/macos/RunnerDeck.app'
-          ditto -c -k --sequesterRsrc --keepParent 'src-tauri/target/${{ matrix.target }}/release/bundle/macos/RunnerDeck.app' 'RunnerDeck-${{ matrix.arch }}.zip'
+          npm run tauri build -- --target '${{ matrix.target }}' --bundles '${{ matrix.bundles }}'
+          mkdir -p release-assets
+          bundle='src-tauri/target/${{ matrix.target }}/release/bundle'
+          if [[ '${{ matrix.platform }}' == macos ]]; then
+            codesign --force --sign - --timestamp=none "$bundle/macos/RunnerDeck.app"
+            codesign --verify --deep --strict "$bundle/macos/RunnerDeck.app"
+            ditto -c -k --sequesterRsrc --keepParent "$bundle/macos/RunnerDeck.app" 'release-assets/RunnerDeck-${{ matrix.arch }}.zip'
+          elif [[ '${{ matrix.platform }}' == windows ]]; then
+            cp "$bundle"/nsis/*.exe release-assets/RunnerDeck-windows-x64-setup.exe
+          else
+            cp "$bundle"/deb/*.deb release-assets/RunnerDeck-linux-x64.deb
+            cp "$bundle"/appimage/*.AppImage release-assets/RunnerDeck-linux-x64.AppImage
+          fi
       - uses: actions/upload-artifact@v4
         with:
-          name: runnerdeck-${{ matrix.arch }}
-          path: RunnerDeck-${{ matrix.arch }}.zip
+          name: runnerdeck-${{ matrix.platform }}-${{ matrix.arch }}
+          path: release-assets/RunnerDeck-*
+          if-no-files-found: error
   publish:
     needs: [prepare, build]
     if: needs.prepare.outputs.tag != ''
@@ -110,7 +140,7 @@ jobs:
           if [[ "$CHANNEL" == dev ]] && ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --target "$SHA" --title "RunnerDeck $TAG" --prerelease --generate-notes
           fi
-          gh release upload "$TAG" RunnerDeck-arm64.zip RunnerDeck-x64.zip --clobber
+          gh release upload "$TAG" RunnerDeck-* --clobber
           if [[ "$CHANNEL" == prod ]]; then
             gh release edit "$TAG" --draft=false --latest
           fi
