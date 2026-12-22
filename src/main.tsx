@@ -1,0 +1,663 @@
+import React, { useEffect, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { invoke } from "@tauri-apps/api/core";
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import "@xterm/xterm/css/xterm.css";
+import "./style.css";
+
+type Runner = {
+  id: string;
+  repo: string;
+  name: string;
+  labels: string;
+  path: string;
+  service: boolean;
+  running: boolean;
+  jobs: number;
+  registered: boolean;
+};
+type Snapshot = { root: string; runners: Runner[] };
+type Release = {
+  version: string;
+  url: string;
+  prerelease: boolean;
+  newer: boolean;
+};
+type LogChunk = { source: string; offset: number; data: string };
+type Registration = {
+  repo: string;
+  name: string;
+  labels: string;
+  service: boolean;
+};
+const initialForm: Registration = {
+  repo: "",
+  name: "",
+  labels: "",
+  service: false,
+};
+const message = (error: unknown) =>
+  typeof error === "string" ? error : String(error);
+
+function RunnerTerminal({ runner }: { runner: Runner }) {
+  const terminalRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal>();
+  const offsets = useRef<Record<string, number>>({});
+  useEffect(() => {
+    if (!terminalRef.current) return;
+    const term = new Terminal({
+      disableStdin: true,
+      convertEol: true,
+      scrollback: 10000,
+      fontFamily: "SF Mono, Menlo, monospace",
+      fontSize: 12,
+      lineHeight: 1.25,
+      theme: {
+        background: "#111720",
+        foreground: "#c7d2e0",
+        cursor: "#70deb3",
+        selectionBackground: "#35465c",
+      },
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(terminalRef.current);
+    fit.fit();
+    termRef.current = term;
+    offsets.current = {};
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const chunks = await invoke<LogChunk[]>("logs", {
+          id: runner.id,
+          offsets: offsets.current,
+        });
+        if (cancelled) return;
+        for (const chunk of chunks) {
+          offsets.current[chunk.source] = chunk.offset;
+          if (chunk.data) term.write(chunk.data);
+        }
+      } catch (error) {
+        if (!cancelled) term.writeln(`\r\nRunnerDeck: ${message(error)}`);
+      }
+      if (!cancelled) timer = setTimeout(poll, 750);
+    };
+    poll();
+    const resize = new ResizeObserver(() => fit.fit());
+    resize.observe(terminalRef.current);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      resize.disconnect();
+      term.dispose();
+    };
+  }, [runner.id]);
+  return (
+    <section className="terminal-card">
+      <div className="terminal-bar">
+        <div>
+          <span className="terminal-symbol">›_</span> Runner output{" "}
+          <span className="muted small">
+            {runner.service ? "Service logs" : "Foreground logs"}
+          </span>
+        </div>
+        <button
+          className="text-button"
+          onClick={() => termRef.current?.clear()}
+        >
+          Clear display
+        </button>
+      </div>
+      <div className="terminal" ref={terminalRef} />
+    </section>
+  );
+}
+
+function App() {
+  const [snapshot, setSnapshot] = useState<Snapshot>({
+    root: "~/runners",
+    runners: [],
+  });
+  const [selected, setSelected] = useState("");
+  const [username, setUsername] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState("");
+  const [modal, setModal] = useState<
+    "register" | "settings" | "destroy" | null
+  >(null);
+  const [form, setForm] = useState(initialForm);
+  const [confirmName, setConfirmName] = useState("");
+  const [filter, setFilter] = useState("");
+  const [dev, setDev] = useState(false);
+  const [version, setVersion] = useState("");
+  const [release, setRelease] = useState<Release | null>();
+  const [checking, setChecking] = useState(false);
+  const runner = snapshot.runners.find((r) => r.id === selected);
+  const refresh = async () => {
+    const result = await invoke<Snapshot>("snapshot");
+    setSnapshot(result);
+    setSelected((old) =>
+      result.runners.some((r) => r.id === old)
+        ? old
+        : (result.runners[0]?.id ?? ""),
+    );
+  };
+  const checkAuth = async () => {
+    try {
+      setUsername(await invoke<string>("auth_status"));
+      setAuthError("");
+    } catch (e) {
+      setUsername("");
+      setAuthError(message(e));
+    }
+  };
+  const checkRelease = async (channel = dev) => {
+    setChecking(true);
+    setRelease(undefined);
+    try {
+      setRelease(
+        await invoke<Release | null>("update_status", { dev: channel }),
+      );
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setChecking(false);
+    }
+  };
+  useEffect(() => {
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        if (live) await refresh();
+      } catch (e) {
+        if (live) setError(message(e));
+      }
+      if (live) timer = setTimeout(poll, 2000);
+    };
+    poll();
+    checkAuth();
+    invoke<string>("app_version").then(setVersion);
+    invoke<{ dev_releases: boolean }>("get_settings")
+      .then((s) => setDev(s.dev_releases))
+      .catch((e) => setError(message(e)));
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, []);
+  const grouped = new Map<string, Runner[]>();
+  for (const r of snapshot.runners.filter((r) =>
+    `${r.repo}/${r.name}`.toLowerCase().includes(filter.toLowerCase()),
+  ))
+    grouped.set(r.repo, [...(grouped.get(r.repo) ?? []), r]);
+  const perform = async (action: string) => {
+    if (!runner || busy) return;
+    setError("");
+    setBusy(action);
+    try {
+      await invoke("runner_action", { id: runner.id, action });
+      await refresh();
+      setModal(null);
+    } catch (e) {
+      setError(message(e));
+      await refresh().catch(() => {});
+    } finally {
+      setBusy("");
+    }
+  };
+  const register = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setBusy("register");
+    setError("");
+    try {
+      const registered = await invoke<Runner>("register_runner", {
+        input: form,
+      });
+      await refresh();
+      setSelected(registered.id);
+      setModal(null);
+      setForm(initialForm);
+    } catch (e) {
+      setError(message(e));
+      await refresh().catch(() => {});
+    } finally {
+      setBusy("");
+    }
+  };
+  const changeChannel = async (next: boolean) => {
+    try {
+      await invoke("set_settings", { devReleases: next });
+      setDev(next);
+      setRelease(undefined);
+    } catch (e) {
+      setError(message(e));
+    }
+  };
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand">
+          <span className="logo">›_</span>
+          <span>
+            Runner<span className="brand-accent">Deck</span>
+          </span>
+        </div>
+        <div className="top-actions">
+          <span className="account">
+            <i className={`dot ${username ? "online" : ""}`} />
+            {username || "GitHub not connected"}
+          </span>
+          <button
+            className="button secondary"
+            onClick={() => {
+              setModal("settings");
+              setRelease(undefined);
+            }}
+          >
+            Settings
+          </button>
+          <button
+            className="button primary"
+            onClick={() => {
+              setForm({ ...initialForm, repo: runner?.repo ?? "" });
+              setModal("register");
+            }}
+            disabled={!!busy}
+          >
+            ＋ Register runner
+          </button>
+        </div>
+      </header>
+      <div className="workspace">
+        <aside className="sidebar">
+          <div className="sidebar-heading">
+            <div>
+              <h2>Repositories</h2>
+              <span className="muted small">
+                {snapshot.runners.length} runners across{" "}
+                {new Set(snapshot.runners.map((r) => r.repo)).size} repositories
+              </span>
+            </div>
+          </div>
+          <div className="filter">
+            <span>⌕</span>
+            <input
+              aria-label="Filter repositories and runners"
+              placeholder="Filter runners…"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+            />
+          </div>
+          <nav className="repos">
+            {[...grouped].map(([repo, runners]) => (
+              <div className="repo-group" key={repo}>
+                <div className="repo-name">
+                  <span>▱</span>
+                  <span title={repo}>{repo}</span>
+                  <span className="count">{runners.length}</span>
+                </div>
+                {runners.map((r) => (
+                  <button
+                    key={r.id}
+                    className={`runner-row ${selected === r.id ? "active" : ""}`}
+                    onClick={() => setSelected(r.id)}
+                  >
+                    <i className={`dot ${r.running ? "online" : ""}`} />
+                    <span>
+                      {r.name}
+                      <small>{r.service ? "Service" : "Foreground"}</small>
+                    </span>
+                    <span className="row-jobs">{r.jobs}</span>
+                  </button>
+                ))}
+              </div>
+            ))}
+            {grouped.size === 0 && (
+              <div className="side-empty">
+                {snapshot.runners.length
+                  ? "No matches"
+                  : "No runners registered"}
+              </div>
+            )}
+          </nav>
+          <footer className="side-footer">
+            <span>Runner storage</span>
+            <code title={snapshot.root}>{snapshot.root}</code>
+          </footer>
+        </aside>
+        <main className="main">
+          <div className="overview">
+            <div>
+              <span className="eyebrow">RUNNER MANAGEMENT</span>
+              <h1>Overview</h1>
+            </div>
+            <div className="summary">
+              <div>
+                <strong>{snapshot.runners.length}</strong>
+                <span>Registered</span>
+              </div>
+              <div>
+                <strong className="green">
+                  {snapshot.runners.filter((r) => r.running).length}
+                </strong>
+                <span>Running</span>
+              </div>
+              <div>
+                <strong>
+                  {snapshot.runners.reduce((sum, r) => sum + r.jobs, 0)}
+                </strong>
+                <span>Jobs completed</span>
+              </div>
+            </div>
+          </div>
+          {error && (
+            <div className="error-banner" role="alert">
+              <span>{error}</span>
+              <button className="text-button" onClick={() => setError("")}>
+                Dismiss
+              </button>
+            </div>
+          )}
+          {authError && (
+            <div className="notice">
+              <div>
+                <strong>Connect GitHub CLI</strong>
+                <p>
+                  Run <code>gh auth login</code> with permission to manage
+                  repository runners, then reconnect.
+                </p>
+              </div>
+              <button className="button secondary" onClick={checkAuth}>
+                Reconnect
+              </button>
+            </div>
+          )}
+          {runner ? (
+            <>
+              <section className="detail">
+                <div className="detail-title">
+                  <div>
+                    <div className="breadcrumb">{runner.repo}</div>
+                    <h2>{runner.name}</h2>
+                  </div>
+                  <span className={`status ${runner.running ? "running" : ""}`}>
+                    <i className={`dot ${runner.running ? "online" : ""}`} />
+                    {runner.running
+                      ? "Running"
+                      : runner.registered
+                        ? "Stopped"
+                        : "Unregistered"}
+                  </span>
+                </div>
+                <div className="metrics">
+                  <div>
+                    <span>Execution mode</span>
+                    <strong>
+                      {runner.service ? "macOS service" : "Foreground"}
+                    </strong>
+                  </div>
+                  <div>
+                    <span>Completed jobs</span>
+                    <strong className="mono">{runner.jobs}</strong>
+                  </div>
+                  <div>
+                    <span>Labels</span>
+                    <strong>{runner.labels || "Default"}</strong>
+                  </div>
+                </div>
+                <div className="path" title={runner.path}>
+                  <span>⌘</span>
+                  <code>{runner.path}</code>
+                </div>
+                <div className="runner-actions">
+                  <button
+                    className={`button ${runner.running ? "secondary" : "primary"}`}
+                    disabled={!!busy || !runner.registered}
+                    onClick={() => perform(runner.running ? "stop" : "start")}
+                  >
+                    {busy === "start" || busy === "stop"
+                      ? "Working…"
+                      : runner.running
+                        ? "■ Stop runner"
+                        : "▶ Start runner"}
+                  </button>
+                  <button
+                    className="button secondary"
+                    disabled={!!busy || !runner.registered}
+                    onClick={() =>
+                      perform(runner.service ? "foreground" : "service")
+                    }
+                  >
+                    {busy === "service" || busy === "foreground"
+                      ? "Switching…"
+                      : runner.service
+                        ? "Switch to foreground"
+                        : "Run as service"}
+                  </button>
+                  <button
+                    className="button danger"
+                    disabled={!!busy}
+                    onClick={() => {
+                      setConfirmName("");
+                      setModal("destroy");
+                    }}
+                  >
+                    Destroy
+                  </button>
+                </div>
+              </section>
+              <RunnerTerminal runner={runner} />
+            </>
+          ) : (
+            <section className="empty-state">
+              <div className="empty-icon">›_</div>
+              <h2>Register your first runner</h2>
+              <p>
+                Connect a repository, install a self-hosted runner, and view its
+                output directly in RunnerDeck.
+              </p>
+              <button
+                className="button primary"
+                onClick={() => setModal("register")}
+              >
+                ＋ Register runner
+              </button>
+            </section>
+          )}
+        </main>
+      </div>
+      {modal && (
+        <div
+          className="modal-overlay"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !busy) setModal(null);
+          }}
+        >
+          <div className="modal" role="dialog" aria-modal="true">
+            <div className="modal-heading">
+              <h2>
+                {modal === "register"
+                  ? "Register runner"
+                  : modal === "settings"
+                    ? "Settings"
+                    : "Destroy runner"}
+              </h2>
+              <button
+                aria-label="Close dialog"
+                className="text-button"
+                disabled={!!busy}
+                onClick={() => setModal(null)}
+              >
+                ✕
+              </button>
+            </div>
+            {error && (
+              <div className="error-banner">
+                <span>{error}</span>
+              </div>
+            )}
+            {modal === "register" && (
+              <form onSubmit={register}>
+                <label>
+                  GitHub repository
+                  <input
+                    required
+                    placeholder="owner/repository"
+                    value={form.repo}
+                    onChange={(e) => setForm({ ...form, repo: e.target.value })}
+                  />
+                </label>
+                <label>
+                  Runner name
+                  <input
+                    required
+                    placeholder="mac-runner-01"
+                    value={form.name}
+                    onChange={(e) => setForm({ ...form, name: e.target.value })}
+                  />
+                </label>
+                <label>
+                  Additional labels <span className="muted">(optional)</span>
+                  <input
+                    placeholder="build, arm64"
+                    value={form.labels}
+                    onChange={(e) =>
+                      setForm({ ...form, labels: e.target.value })
+                    }
+                  />
+                </label>
+                <label className="toggle-row">
+                  <span>
+                    <strong>Install as service</strong>
+                    <small>Use a macOS LaunchAgent to run at login.</small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={form.service}
+                    onChange={(e) =>
+                      setForm({ ...form, service: e.target.checked })
+                    }
+                  />
+                </label>
+                <p className="muted small">
+                  The official runner binary is downloaded and registered using
+                  your GitHub CLI account.
+                </p>
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    className="button secondary"
+                    disabled={!!busy}
+                    onClick={() => setModal(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button className="button primary" disabled={!!busy}>
+                    {busy === "register"
+                      ? "Installing runner…"
+                      : "Register runner"}
+                  </button>
+                </div>
+              </form>
+            )}
+            {modal === "settings" && (
+              <div>
+                <div className="settings-line">
+                  <span>Installed version</span>
+                  <strong>v{version || "…"}</strong>
+                </div>
+                <div className="settings-line">
+                  <span>GitHub account</span>
+                  <strong>{username || "Disconnected"}</strong>
+                </div>
+                <label className="toggle-row">
+                  <span>
+                    <strong>Developer releases</strong>
+                    <small>Include pre-release builds in update checks.</small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={dev}
+                    onChange={(e) => changeChannel(e.target.checked)}
+                  />
+                </label>
+                <button
+                  className="button secondary"
+                  onClick={() => checkRelease()}
+                  disabled={checking}
+                >
+                  {checking ? "Checking…" : "Check for updates"}
+                </button>
+                {release === null && (
+                  <p className="muted">
+                    No releases available for this channel yet.
+                  </p>
+                )}
+                {release && (
+                  <div className="release">
+                    <strong>
+                      {release.newer ? "Update available" : "Latest release"} ·
+                      v{release.version}
+                    </strong>
+                    <span className="muted">
+                      {release.prerelease ? "Developer build" : "Production"}
+                    </span>
+                    <button
+                      className="button secondary"
+                      onClick={() =>
+                        invoke("open_release", { url: release.url }).catch(
+                          (e) => setError(message(e)),
+                        )
+                      }
+                    >
+                      Open download
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+            {modal === "destroy" && runner && (
+              <>
+                <p>
+                  Remove <strong>{runner.name}</strong> from GitHub and
+                  permanently delete its local runner installation, workspaces
+                  and logs.
+                </p>
+                <label>
+                  Type the runner name to confirm
+                  <input
+                    value={confirmName}
+                    onChange={(e) => setConfirmName(e.target.value)}
+                    placeholder={runner.name}
+                  />
+                </label>
+                <div className="modal-actions">
+                  <button
+                    className="button secondary"
+                    disabled={!!busy}
+                    onClick={() => setModal(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    className="button danger filled"
+                    disabled={!!busy || confirmName !== runner.name}
+                    onClick={() => perform("destroy")}
+                  >
+                    {busy ? "Removing…" : "Destroy runner"}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+createRoot(document.getElementById("root")!).render(<App />);

@@ -1,0 +1,114 @@
+name: Release RunnerDeck
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+concurrency:
+  group: runnerdeck-release
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      channel: ${{ steps.version.outputs.channel }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          fetch-depth: 0
+      - name: Prepare production release with Release Please
+        id: release
+        uses: googleapis/release-please-action@v4
+        with:
+          target-branch: main
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+      - name: Resolve release channel and version
+        id: version
+        env:
+          RELEASE_CREATED: ${{ steps.release.outputs.release_created }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag_name }}
+          RELEASE_SHA: ${{ steps.release.outputs.sha }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+          IS_DISPATCH: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          if [[ "$RELEASE_CREATED" == true ]]; then
+            echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+            echo "channel=prod" >> "$GITHUB_OUTPUT"
+            echo "sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
+          elif [[ "$IS_DISPATCH" == false && "$HEAD_BRANCH" != release-please--* && "$HEAD_BRANCH" != release && "$HEAD_BRANCH" != release/* ]]; then
+            next=$(node -p 'const [a,b,c] = require("./package.json").version.split(".").map(Number); `${a}.${b}.${c+1}`')
+            echo "tag=v${next}-dev.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "channel=dev" >> "$GITHUB_OUTPUT"
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          elif [[ "$IS_DISPATCH" == false ]]; then
+            echo "::error::Production releases must merge the Release Please release branch with its generated release metadata."
+            exit 1
+          fi
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.tag != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            arch: x64
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUNNERDECK_RELEASE_VERSION: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build native application
+        run: |
+          export RUNNERDECK_RELEASE_VERSION="${RUNNERDECK_RELEASE_VERSION#v}"
+          rustup target add '${{ matrix.target }}'
+          npm run tauri build -- --target '${{ matrix.target }}' --bundles app
+          ditto -c -k --sequesterRsrc --keepParent 'src-tauri/target/${{ matrix.target }}/release/bundle/macos/RunnerDeck.app' 'RunnerDeck-${{ matrix.arch }}.zip'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runnerdeck-${{ matrix.arch }}
+          path: RunnerDeck-${{ matrix.arch }}.zip
+  publish:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.tag != ''
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: runnerdeck-*
+          merge-multiple: true
+      - name: Publish release assets
+        run: |
+          if [[ "$CHANNEL" == dev ]] && ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target "$SHA" --title "RunnerDeck $TAG" --prerelease --generate-notes
+          fi
+          gh release upload "$TAG" RunnerDeck-arm64.zip RunnerDeck-x64.zip --clobber
+          if [[ "$CHANNEL" == prod ]]; then
+            gh release edit "$TAG" --draft=false --latest
+          fi
