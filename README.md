@@ -31,7 +31,8 @@ The public OAuth Client ID is in `src-tauri/oauth-client-id.txt`. The OAuth app 
 
 ## Runner management
 
-- Register a repository using `owner/repo`, choose a unique runner name, add optional labels, and optionally install a native service. RunnerDeck downloads and checksum-verifies the official GitHub runner package for your OS and CPU architecture.
+- Search and select a repository you administer, choose a unique runner name, add optional labels, and optionally install a native service. RunnerDeck downloads and checksum-verifies the official GitHub runner package for your OS and CPU architecture.
+- Add more custom labels from a registered runner's dashboard at any time. GitHub applies them to the existing registration, and RunnerDeck updates the displayed labels.
 - Runners are grouped by repository. Each installation lives at `~/runners/owner/repo/runner-name` on macOS/Linux or `%USERPROFILE%\runners\owner\repo\runner-name` on Windows, supporting multiple runners per repository and avoiding collisions across owners.
 - Start or stop a runner using the dashboard. Foreground runners have no external Terminal window. Their stdout and stderr are captured to `runnerdeck.log`. They can continue running if the app quits and reconnect when RunnerDeck reopens.
 - On macOS, the official `svc.sh` installs a LaunchAgent. On Linux, RunnerDeck installs a systemd user service invoking the official `runsvc.sh`, starting at user login. On Windows the app uses the official runner's `config.cmd --runasservice`; Windows requires running RunnerDeck as Administrator for service configuration or mode changes, and service accounts may need additional permissions for jobs.
