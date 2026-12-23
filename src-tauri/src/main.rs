@@ -602,6 +602,18 @@ fn download_archive(url: &str, checksum: &str, dir: &Path) -> Result<()> {
     }
     fs::remove_file(archive).map_err(err)
 }
+fn validate_labels(labels: &str) -> Result<()> {
+    if !labels
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | ' ' | '-' | '_' | '.'))
+    {
+        return Err(
+            "Labels may contain letters, numbers, spaces, commas, dashes, underscores and periods"
+                .into(),
+        );
+    }
+    Ok(())
+}
 fn register(input: Registration) -> Result<RunnerView> {
     let repo = input.repo.trim().to_owned();
     let name = input.name.trim().to_owned();
@@ -612,16 +624,7 @@ fn register(input: Registration) -> Result<RunnerView> {
             "A folder already exists for this runner. Pick a different runner name.".into(),
         );
     }
-    if !input
-        .labels
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | ' ' | '-' | '_' | '.'))
-    {
-        return Err(
-            "Labels may contain letters, numbers, spaces, commas, dashes, underscores and periods"
-                .into(),
-        );
-    }
+    validate_labels(&input.labels)?;
     #[cfg(windows)]
     if input.service {
         platform::require_admin()?;
@@ -710,6 +713,53 @@ fn register(input: Registration) -> Result<RunnerView> {
         let _ = fs::remove_dir_all(&dir);
     }
     result
+}
+fn add_runner_labels_impl(id: &str, labels: &str) -> Result<()> {
+    validate_labels(labels)?;
+    let mut names = Vec::new();
+    for label in labels.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !names
+            .iter()
+            .any(|name: &&str| name.eq_ignore_ascii_case(label))
+        {
+            names.push(label);
+        }
+    }
+    if names.is_empty() {
+        return Err("Enter at least one label".into());
+    }
+    let dir = parse_id(id)?;
+    let mut runner = load(&dir)?;
+    repo_parts(&runner.repo)?;
+    if !dir.join(".runner").is_file() {
+        return Err("Runner is not registered".into());
+    }
+    // The installed runner's configuration identifies its GitHub registration, including adopted runners.
+    let config: Value = read_json(&dir.join(".runner"))?;
+    let runner_id = config["agentId"]
+        .as_u64()
+        .filter(|id| *id > 0)
+        .ok_or("The local runner configuration has no GitHub runner ID")?;
+    let url = format!("https://github.com/{}", runner.repo);
+    if !config["gitHubUrl"]
+        .as_str()
+        .is_some_and(|v| v.trim_end_matches('/').eq_ignore_ascii_case(&url))
+        || !config["agentName"]
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case(&runner.name))
+    {
+        return Err("Local runner configuration does not match its registration".into());
+    }
+    let response = github::add_labels(&runner.repo, runner_id, &names)?;
+    runner.labels = response["labels"]
+        .as_array()
+        .ok_or("Invalid GitHub runner labels response")?
+        .iter()
+        .filter(|label| label["type"] == "custom")
+        .filter_map(|label| label["name"].as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    save(&dir, &runner)
 }
 fn change(id: &str, action: &str) -> Result<()> {
     let dir = parse_id(id)?;
@@ -835,6 +885,16 @@ async fn register_runner(input: Registration) -> Result<RunnerView> {
     background(move || register(input)).await
 }
 #[tauri::command]
+async fn list_repositories() -> Result<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(github::repositories)
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+async fn add_runner_labels(id: String, labels: String) -> Result<()> {
+    background(move || add_runner_labels_impl(&id, &labels)).await
+}
+#[tauri::command]
 async fn runner_action(id: String, action: String) -> Result<()> {
     background(move || change(&id, &action)).await
 }
@@ -924,6 +984,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             snapshot,
             register_runner,
+            list_repositories,
+            add_runner_labels,
             runner_action,
             logs,
             auth_status,
@@ -1023,6 +1085,15 @@ mod tests {
                 return Err("Foreground runner not running".into());
             }
             eprintln!("Foreground runner started");
+            add_runner_labels_impl(&id, "runnerdeck-smoke-added")?;
+            let runner = load(&dir)?;
+            let labels: Vec<_> = runner.labels.split(',').map(str::trim).collect();
+            if !labels.contains(&"runnerdeck-smoke")
+                || !labels.contains(&"runnerdeck-smoke-added")
+                || !foreground_running(&dir, &runner)
+            {
+                return Err("Adding labels did not preserve the runner and its labels".into());
+            }
             change(&id, "service")?;
             thread::sleep(Duration::from_secs(3));
             if !service_running(&dir) {

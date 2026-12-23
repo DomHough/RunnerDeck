@@ -138,14 +138,22 @@ fn access_token() -> Result<String> {
     }
     Ok(current.access_token.clone())
 }
-fn request(method: Method, endpoint: &str, token: &str) -> Result<Value> {
-    let response = client()?
+fn request_with_body(
+    method: Method,
+    endpoint: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> Result<Value> {
+    let request = client()?
         .request(method, format!("https://api.github.com/{endpoint}"))
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
-        .bearer_auth(token)
-        .send()
-        .map_err(http_error)?;
+        .bearer_auth(token);
+    let request = match body {
+        Some(body) => request.json(body),
+        None => request,
+    };
+    let response = request.send().map_err(http_error)?;
     let status = response.status();
     let data: Value = response.json().map_err(err)?;
     if !status.is_success() {
@@ -156,8 +164,49 @@ fn request(method: Method, endpoint: &str, token: &str) -> Result<Value> {
     }
     Ok(data)
 }
+fn request(method: Method, endpoint: &str, token: &str) -> Result<Value> {
+    request_with_body(method, endpoint, token, None)
+}
 pub fn api(method: Method, endpoint: &str) -> Result<Value> {
     request(method, endpoint, &access_token()?)
+}
+pub fn add_labels(repo: &str, runner_id: u64, labels: &[&str]) -> Result<Value> {
+    request_with_body(
+        Method::POST,
+        &format!("repos/{repo}/actions/runners/{runner_id}/labels"),
+        &access_token()?,
+        Some(&serde_json::json!({ "labels": labels })),
+    )
+}
+pub fn repositories() -> Result<Vec<String>> {
+    let token = access_token()?;
+    let mut repositories = Vec::new();
+    for page in 1.. {
+        let data = request(
+            Method::GET,
+            &format!("user/repos?affiliation=owner,collaborator,organization_member&sort=full_name&direction=asc&per_page=100&page={page}"),
+            &token,
+        )?;
+        let entries = data
+            .as_array()
+            .ok_or("Invalid GitHub repositories response")?;
+        repositories.extend(entries.iter().filter_map(|repo| {
+            if repo["permissions"]["admin"] == true
+                && repo["archived"] != true
+                && repo["disabled"] != true
+            {
+                repo["full_name"].as_str().map(str::to_owned)
+            } else {
+                None
+            }
+        }));
+        if entries.len() < 100 {
+            break;
+        }
+    }
+    repositories.sort_by_key(|repo| repo.to_ascii_lowercase());
+    repositories.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    Ok(repositories)
 }
 pub fn login() -> Result<String> {
     api(Method::GET, "user")?["login"]

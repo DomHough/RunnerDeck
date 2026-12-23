@@ -136,9 +136,14 @@ function App() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
   const [modal, setModal] = useState<
-    "register" | "settings" | "destroy" | "auth" | null
+    "register" | "settings" | "destroy" | "auth" | "labels" | null
   >(null);
   const [form, setForm] = useState(initialForm);
+  const [repositories, setRepositories] = useState<string[] | null>(null);
+  const [repoSearch, setRepoSearch] = useState("");
+  const [repoError, setRepoError] = useState("");
+  const [repoAttempt, setRepoAttempt] = useState(0);
+  const [newLabels, setNewLabels] = useState("");
   const [platform, setPlatform] = useState("macos");
   const [clientId, setClientId] = useState("");
   const [configuredId, setConfiguredId] = useState("");
@@ -168,6 +173,45 @@ function App() {
   const [release, setRelease] = useState<Release | null>();
   const [checking, setChecking] = useState(false);
   const runner = snapshot.runners.find((r) => r.id === selected);
+  const matchingRepos = repositories?.filter((repo) =>
+    repo.toLowerCase().includes(repoSearch.trim().toLowerCase()),
+  );
+  const openRegister = () => {
+    if (!username) {
+      openAuth();
+      return;
+    }
+    setError("");
+    setForm({ ...initialForm, repo: runner?.repo ?? "" });
+    setRepoSearch("");
+    setRepositories(null);
+    setRepoError("");
+    setModal("register");
+  };
+  useEffect(() => {
+    if (modal !== "register") return;
+    let active = true;
+    setRepositories(null);
+    setRepoError("");
+    invoke<string[]>("list_repositories")
+      .then((repos) => {
+        if (!active) return;
+        setRepositories(repos);
+        setForm((previous) => ({
+          ...previous,
+          repo:
+            repos.find(
+              (repo) => repo.toLowerCase() === previous.repo.toLowerCase(),
+            ) ?? "",
+        }));
+      })
+      .catch((e) => {
+        if (active) setRepoError(message(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [modal, repoAttempt]);
   const refresh = async () => {
     const result = await invoke<Snapshot>("snapshot");
     setSnapshot(result);
@@ -306,6 +350,7 @@ function App() {
   };
   const register = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (!form.repo || !repositories || busy) return;
     setBusy("register");
     setError("");
     try {
@@ -319,6 +364,22 @@ function App() {
     } catch (e) {
       setError(message(e));
       await refresh().catch(() => {});
+    } finally {
+      setBusy("");
+    }
+  };
+  const addLabels = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!runner || busy) return;
+    setError("");
+    setBusy("labels");
+    try {
+      await invoke("add_runner_labels", { id: runner.id, labels: newLabels });
+      await refresh();
+      setModal(null);
+      setNewLabels("");
+    } catch (e) {
+      setError(message(e));
     } finally {
       setBusy("");
     }
@@ -357,11 +418,7 @@ function App() {
           </button>
           <button
             className="button primary"
-            onClick={() => {
-              setForm({ ...initialForm, repo: runner?.repo ?? "" });
-              if (username) setModal("register");
-              else openAuth();
-            }}
+            onClick={openRegister}
             disabled={!!busy}
           >
             ＋ Register runner
@@ -501,7 +558,24 @@ function App() {
                     <strong className="mono">{runner.jobs}</strong>
                   </div>
                   <div>
-                    <span>Labels</span>
+                    <div className="metric-label-heading">
+                      <span>Labels</span>
+                      <button
+                        className="text-button"
+                        disabled={!!busy || !runner.registered}
+                        onClick={() => {
+                          if (!username) {
+                            openAuth();
+                            return;
+                          }
+                          setError("");
+                          setNewLabels("");
+                          setModal("labels");
+                        }}
+                      >
+                        ＋ Add labels
+                      </button>
+                    </div>
                     <strong>{runner.labels || "Default"}</strong>
                   </div>
                 </div>
@@ -558,7 +632,8 @@ function App() {
               </p>
               <button
                 className="button primary"
-                onClick={() => (username ? setModal("register") : openAuth())}
+                onClick={openRegister}
+                disabled={!!busy}
               >
                 ＋ Register runner
               </button>
@@ -583,7 +658,9 @@ function App() {
                     ? "Settings"
                     : modal === "auth"
                       ? "Sign in to GitHub"
-                      : "Destroy runner"}
+                      : modal === "labels"
+                        ? "Add runner labels"
+                        : "Destroy runner"}
               </h2>
               <button
                 aria-label="Close dialog"
@@ -665,12 +742,64 @@ function App() {
                 <label>
                   GitHub repository
                   <input
-                    required
-                    placeholder="owner/repository"
-                    value={form.repo}
-                    onChange={(e) => setForm({ ...form, repo: e.target.value })}
+                    type="search"
+                    placeholder="Search repositories…"
+                    value={repoSearch}
+                    disabled={!!busy}
+                    onChange={(e) => setRepoSearch(e.target.value)}
                   />
                 </label>
+                <div
+                  className="repo-picker"
+                  role="group"
+                  aria-label="Available repositories"
+                >
+                  {repoError ? (
+                    <div className="repo-picker-message">
+                      <span role="alert">{repoError}</span>
+                      <button
+                        type="button"
+                        className="button secondary"
+                        onClick={() => setRepoAttempt((old) => old + 1)}
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  ) : matchingRepos === undefined ? (
+                    <div className="repo-picker-message" role="status">
+                      Loading repositories…
+                    </div>
+                  ) : matchingRepos.length === 0 ? (
+                    <div className="repo-picker-message" role="status">
+                      {repositories?.length
+                        ? "No matching repositories"
+                        : "No repositories with administrator access found"}
+                    </div>
+                  ) : (
+                    matchingRepos.map((repo) => (
+                      <button
+                        key={repo}
+                        type="button"
+                        className={`repo-option ${form.repo === repo ? "active" : ""}`}
+                        aria-pressed={form.repo === repo}
+                        disabled={!!busy}
+                        onClick={() =>
+                          setForm((previous) => ({ ...previous, repo }))
+                        }
+                      >
+                        <span>{repo}</span>
+                        {form.repo === repo && <span aria-hidden="true">✓</span>}
+                      </button>
+                    ))
+                  )}
+                </div>
+                <div className="repo-selection small" aria-live="polite">
+                  {repositories && form.repo ? (
+                    <span>Selected <strong>{form.repo}</strong></span>
+                  ) : (
+                    "Select a repository to register a runner."
+                  )}
+                </div>
                 <label>
                   Runner name
                   <input
@@ -722,10 +851,53 @@ function App() {
                   >
                     Cancel
                   </button>
-                  <button className="button primary" disabled={!!busy}>
+                  <button
+                    className="button primary"
+                    disabled={!!busy || !repositories || !form.repo}
+                  >
                     {busy === "register"
                       ? "Installing runner…"
                       : "Register runner"}
+                  </button>
+                </div>
+              </form>
+            )}
+            {modal === "labels" && runner && (
+              <form onSubmit={addLabels}>
+                <p className="muted small">
+                  {runner.repo} / {runner.name}
+                </p>
+                <label>
+                  Additional labels
+                  <input
+                    required
+                    autoFocus
+                    placeholder="build, gpu"
+                    value={newLabels}
+                    disabled={!!busy}
+                    onChange={(e) => setNewLabels(e.target.value)}
+                  />
+                </label>
+                <p className="muted small">
+                  Separate multiple labels with commas. Labels are added to the
+                  existing GitHub registration.
+                </p>
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    className="button secondary"
+                    disabled={!!busy}
+                    onClick={closeModal}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    className="button primary"
+                    disabled={
+                      !!busy || !newLabels.split(",").some((label) => label.trim())
+                    }
+                  >
+                    {busy === "labels" ? "Adding labels…" : "Add labels"}
                   </button>
                 </div>
               </form>
