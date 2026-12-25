@@ -349,3 +349,29 @@ pub fn set_test_token() {
         });
     }
 }
+
+/// Fetch only numeric asset IDs from RunnerDeck's own private repository.
+/// Reqwest removes Authorization on cross-host redirects to GitHub storage.
+pub fn release_asset(id: u64, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let response = client()?
+        .get(format!(
+            "https://api.github.com/repos/{}/releases/assets/{id}",
+            super::RELEASE_REPO
+        ))
+        .header("Accept", "application/octet-stream")
+        .bearer_auth(access_token()?)
+        .timeout(Duration::from_secs(300))
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Update download failed: {}", e.without_url()))?;
+    let mut bytes = Vec::new();
+    response
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(err)?;
+    if bytes.is_empty() || bytes.len() as u64 > limit {
+        return Err("Invalid update download size".into());
+    }
+    Ok(bytes)
+}

@@ -47,7 +47,9 @@ Feature branches merged into `main` publish a development prerelease with a vers
 
 Release Please maintains its production release branch and pull request (`release-please--branches--main`, with a component suffix if applicable). Merge that release PR into `main` to publish a production release. The release workflow publishes the stable draft only after all application builds succeed.
 
-The app defaults to production updates. In Settings, enable **Developer releases** to include prereleases. Check for updates and open the selected release's download page. Choose the package for your platform. GitHub authentication is required to access this private repository. Current macOS packages are ad-hoc signed and not notarized, and Windows installers are unsigned.
+Sign in to GitHub for access to this private repository. In **Settings**, click **Check for updates**, then **Update and restart**. RunnerDeck downloads the matching macOS app, Windows NSIS installer, Linux AppImage or Debian package, verifies its signature and version, installs it and restarts. The OS may ask for administrator approval. Production is the default. Enable **Developer releases** to include prereleases. Older builds need one manual upgrade to get the updater. Releases without a matching signed package offer a manual download.
+
+The release workflow signs the final packages with the GitHub Actions secret `RUNNERDECK_UPDATE_KEY` and uploads a matching `.sig` file for each. The public key is pinned in `src-tauri/tauri.conf.json`. Keep the private key backed up outside the repository. Changing the key requires a transition release signed with the previous key. These update signatures are separate from OS signing. macOS packages are ad-hoc signed and not notarized, and Windows installers lack Authenticode signatures.
 
 ## Development verification
 

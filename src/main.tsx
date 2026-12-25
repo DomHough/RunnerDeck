@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -23,6 +23,7 @@ type Release = {
   url: string;
   prerelease: boolean;
   newer: boolean;
+  installable: boolean;
 };
 type DevicePrompt = {
   user_code: string;
@@ -171,6 +172,7 @@ function App() {
   const [dev, setDev] = useState(false);
   const [version, setVersion] = useState("");
   const [release, setRelease] = useState<Release | null>();
+  const [installing, setInstalling] = useState("");
   const [checking, setChecking] = useState(false);
   const runner = snapshot.runners.find((r) => r.id === selected);
   const matchingRepos = repositories?.filter((repo) =>
@@ -230,7 +232,20 @@ function App() {
       setAuthError(message(e));
     }
   };
+  const installUpdate = async (version: string) => {
+    setError("");
+    setInstalling("Preparing update…");
+    try {
+      const progress = new Channel<string>();
+      progress.onmessage = setInstalling;
+      await invoke("install_update", { version, progress });
+    } catch (e) {
+      setInstalling("");
+      setError(message(e));
+    }
+  };
   const checkRelease = async (channel = dev) => {
+    setError("");
     setChecking(true);
     setRelease(undefined);
     try {
@@ -645,7 +660,7 @@ function App() {
         <div
           className="modal-overlay"
           onMouseDown={(e) => {
-            if (e.target === e.currentTarget && !busy && !authBusy)
+            if (e.target === e.currentTarget && !busy && !authBusy && !installing)
               closeModal();
           }}
         >
@@ -665,7 +680,7 @@ function App() {
               <button
                 aria-label="Close dialog"
                 className="text-button"
-                disabled={!!busy || authBusy}
+                disabled={!!busy || authBusy || !!installing}
                 onClick={closeModal}
               >
                 ✕
@@ -914,6 +929,7 @@ function App() {
                 </div>
                 <button
                   className="button secondary"
+                  disabled={!!installing || checking}
                   onClick={username ? signOut : openAuth}
                 >
                   {username ? "Sign out" : "Sign in with GitHub"}
@@ -925,6 +941,7 @@ function App() {
                   </span>
                   <input
                     type="checkbox"
+                    disabled={!!installing || checking}
                     checked={dev}
                     onChange={(e) => changeChannel(e.target.checked)}
                   />
@@ -932,7 +949,7 @@ function App() {
                 <button
                   className="button secondary"
                   onClick={() => checkRelease()}
-                  disabled={checking}
+                  disabled={checking || !!installing}
                 >
                   {checking ? "Checking…" : "Check for updates"}
                 </button>
@@ -950,15 +967,28 @@ function App() {
                     <span className="muted">
                       {release.prerelease ? "Developer build" : "Production"}
                     </span>
+                    {release.newer && release.installable && (
+                      <button
+                        className="button primary"
+                        disabled={!!installing}
+                        onClick={() => installUpdate(release.version)}
+                      >
+                        <span aria-live="polite">{installing || "Update and restart"}</span>
+                      </button>
+                    )}
+                    {release.newer && !release.installable && (
+                      <small>This update requires a manual download.</small>
+                    )}
                     <button
                       className="button secondary"
+                      disabled={!!installing}
                       onClick={() =>
                         invoke("open_release", { url: release.url }).catch(
                           (e) => setError(message(e)),
                         )
                       }
                     >
-                      Open download
+                      {release.installable ? "View release" : "Open download"}
                     </button>
                   </div>
                 )}
