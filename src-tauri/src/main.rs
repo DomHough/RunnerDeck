@@ -2,6 +2,7 @@
 
 mod github;
 mod platform;
+mod updates;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -75,14 +76,6 @@ struct Snapshot {
 struct Settings {
     dev_releases: bool,
 }
-#[derive(Serialize)]
-struct Update {
-    version: String,
-    url: String,
-    prerelease: bool,
-    newer: bool,
-}
-
 fn home() -> Result<PathBuf> {
     dirs::home_dir().ok_or("User home directory is unavailable".into())
 }
@@ -826,46 +819,6 @@ fn settings() -> Result<Settings> {
         })
     }
 }
-fn check_update(dev: bool) -> Result<Option<Update>> {
-    let releases = github::api(
-        Method::GET,
-        &format!("repos/{RELEASE_REPO}/releases?per_page=100"),
-    )?;
-    let releases = releases.as_array().ok_or("Invalid releases response")?;
-    let current = semver::Version::parse(&app_version()).map_err(err)?;
-    let compatible = |release: &Value| {
-        release["assets"].as_array().is_some_and(|assets| {
-            assets.iter().any(|asset| {
-                let name = asset["name"].as_str().unwrap_or_default();
-                match (env::consts::OS, env::consts::ARCH) {
-                    ("macos", "aarch64") => name == "RunnerDeck-arm64.zip",
-                    ("macos", "x86_64") => name == "RunnerDeck-x64.zip",
-                    ("windows", "x86_64") => name == "RunnerDeck-windows-x64-setup.exe",
-                    ("linux", "x86_64") => matches!(
-                        name,
-                        "RunnerDeck-linux-x64.deb" | "RunnerDeck-linux-x64.AppImage"
-                    ),
-                    _ => false,
-                }
-            })
-        })
-    };
-    let latest = releases
-        .iter()
-        .filter(|r| r["draft"] != true && (dev || r["prerelease"] != true) && compatible(r))
-        .filter_map(|r| {
-            let version =
-                semver::Version::parse(r["tag_name"].as_str()?.trim_start_matches('v')).ok()?;
-            Some((version, r))
-        })
-        .max_by(|a, b| a.0.cmp(&b.0));
-    Ok(latest.map(|(version, release)| Update {
-        newer: version > current,
-        version: version.to_string(),
-        url: release["html_url"].as_str().unwrap_or_default().into(),
-        prerelease: release["prerelease"] == true,
-    }))
-}
 async fn background<T: Send + 'static>(
     f: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -922,12 +875,6 @@ async fn set_settings(dev_releases: bool) -> Result<Settings> {
     .await
 }
 #[tauri::command]
-async fn update_status(dev: bool) -> Result<Option<Update>> {
-    tauri::async_runtime::spawn_blocking(move || check_update(dev))
-        .await
-        .map_err(err)?
-}
-#[tauri::command]
 fn app_version() -> String {
     if let Some(version) = option_env!("RUNNERDECK_RELEASE_VERSION") {
         return version.into();
@@ -981,6 +928,7 @@ fn platform_name() -> String {
 }
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             snapshot,
             register_runner,
@@ -991,7 +939,8 @@ fn main() {
             auth_status,
             get_settings,
             set_settings,
-            update_status,
+            updates::update_status,
+            updates::install_update,
             app_version,
             open_release,
             oauth_client_id,

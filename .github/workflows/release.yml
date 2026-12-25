@@ -109,12 +109,25 @@ jobs:
             codesign --force --sign - --timestamp=none "$bundle/macos/RunnerDeck.app"
             codesign --verify --deep --strict "$bundle/macos/RunnerDeck.app"
             ditto -c -k --sequesterRsrc --keepParent "$bundle/macos/RunnerDeck.app" 'release-assets/RunnerDeck-${{ matrix.arch }}.zip'
+            COPYFILE_DISABLE=1 tar -czf 'release-assets/RunnerDeck-${{ matrix.arch }}.app.tar.gz' -C "$bundle/macos" RunnerDeck.app
           elif [[ '${{ matrix.platform }}' == windows ]]; then
             cp "$bundle"/nsis/*.exe release-assets/RunnerDeck-windows-x64-setup.exe
           else
             cp "$bundle"/deb/*.deb release-assets/RunnerDeck-linux-x64.deb
             cp "$bundle"/appimage/*.AppImage release-assets/RunnerDeck-linux-x64.AppImage
           fi
+      - name: Sign final updater packages
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.RUNNERDECK_UPDATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: |
+          test -n "$TAURI_SIGNING_PRIVATE_KEY" || { echo "::error::Missing RUNNERDECK_UPDATE_KEY"; exit 1; }
+          for file in release-assets/RunnerDeck-*; do
+            [[ "$file" == *.zip ]] && continue
+            npm run tauri -- signer sign --app-version "${RUNNERDECK_RELEASE_VERSION#v}" "$file"
+            test -s "$file.sig"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: runnerdeck-${{ matrix.platform }}-${{ matrix.arch }}
