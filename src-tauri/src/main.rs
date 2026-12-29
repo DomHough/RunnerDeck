@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod activity;
 mod github;
 mod jobs;
 mod platform;
@@ -57,6 +58,8 @@ struct RunnerView {
     running: bool,
     jobs: u64,
     current_job: Option<String>,
+    current_started: Option<String>,
+    current_link: Option<activity::Link>,
     recent: Vec<jobs::Finished>,
     registered: bool,
 }
@@ -409,6 +412,8 @@ fn view(dir: &Path, mut runner: Runner) -> Result<RunnerView> {
         service,
         running,
         jobs,
+        current_started: history.started.filter(|_| running),
+        current_link: history.link.filter(|_| running),
         current_job: history.current.filter(|_| running),
         recent: history.recent,
         registered: dir.join(".runner").is_file(),
@@ -527,8 +532,10 @@ fn stop(dir: &Path, runner: &mut Runner) -> Result<()> {
         }
     }
     runner.pid = None;
+    // What the runner logged about the job it was stopped in, before that job is let go.
+    let _ = count_jobs(dir, runner);
     if let Some(history) = &mut runner.history {
-        history.current = None;
+        history.clear_current();
     }
     save(dir, runner)
 }
@@ -884,6 +891,77 @@ fn sync_runner_labels(id: &str) -> Result<()> {
     runner.labels = labels;
     save(&dir, &runner)
 }
+/// The job a runner is on, or else its last one. These requests run outside the lock too.
+fn runner_job_impl(id: &str, running: bool) -> Result<Option<activity::Job>> {
+    let dir = parse_id(id)?;
+    let runner = load(&dir)?;
+    let mut history = runner.history.unwrap_or_default();
+    if !running {
+        // Left over from a runner that ended without saying so.
+        history.clear_current();
+    }
+    let last = history.recent.last();
+    let (key, link) = match (&history.current, &history.started, last) {
+        (Some(_), Some(started), _) => (started.as_str(), &history.link),
+        (_, _, Some(last)) => (last.key(), &last.link),
+        _ => return Ok(None),
+    };
+    if let Some(link) = link {
+        return activity::fetch(&runner.repo, link).map(Some);
+    }
+    if history.current.is_none() {
+        return Ok(None);
+    }
+    let known: Vec<_> = history
+        .recent
+        .iter()
+        .filter_map(|job| job.link.as_ref())
+        .collect();
+    let job = activity::find_running(&runner.repo, &runner.name, &known)?;
+    if let Some(job) = &job {
+        // If something else holds the lock, the next look finds the job again.
+        if let Ok(_guard) = LOCK.try_lock() {
+            let mut runner = load(&dir)?;
+            if let Some(history) = &mut runner.history {
+                history.set_link(key, job.link());
+            }
+            save(&dir, &runner)?;
+        }
+    }
+    Ok(job)
+}
+/// Finds jobs on GitHub that finished while RunnerDeck wasn't there to see them.
+fn link_history_impl(id: &str) -> Result<()> {
+    let dir = parse_id(id)?;
+    let runner = load(&dir)?;
+    let unlinked = |history: &jobs::History| history.recent.iter().any(|job| job.link.is_none());
+    if !runner.history.as_ref().is_some_and(unlinked) {
+        return Ok(());
+    }
+    let found = activity::finished(&runner.repo, &runner.name)?;
+    let _guard = LOCK.lock().map_err(err)?;
+    let mut runner = load(&dir)?;
+    let Some(history) = &mut runner.history else {
+        return Ok(());
+    };
+    let mut taken: Vec<String> = history
+        .recent
+        .iter()
+        .filter_map(|job| Some(job.link.as_ref()?.url.clone()))
+        .collect();
+    for job in history.recent.iter_mut().rev() {
+        if job.link.is_some() {
+            continue;
+        }
+        if let Some(found) = activity::ended_at(&found, &job.at, &taken) {
+            let link = found.link();
+            taken.push(link.url.clone());
+            job.link = Some(link);
+            job.started = job.started.take().or_else(|| found.started());
+        }
+    }
+    save(&dir, &runner)
+}
 /// The labels GitHub's runner gives itself on this machine when it registers.
 fn default_labels() -> [&'static str; 3] {
     [
@@ -1011,6 +1089,43 @@ async fn workflow_requirements(repo: String) -> Result<Vec<workflows::Requiremen
         .map_err(err)?
 }
 #[tauri::command]
+async fn runner_job(id: String, running: bool) -> Result<Option<activity::Job>> {
+    tauri::async_runtime::spawn_blocking(move || runner_job_impl(&id, running))
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+async fn link_history(id: String) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || link_history_impl(&id))
+        .await
+        .map_err(err)?
+}
+/// `link` is given once the job has ended, when GitHub has its log and the runner no longer does.
+#[tauri::command]
+async fn step_output(
+    id: String,
+    from: String,
+    to: Option<String>,
+    link: Option<activity::Link>,
+) -> Result<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = parse_id(&id)?;
+        match link {
+            Some(link) => activity::github_output(&load(&dir)?.repo, &link, &from, to.as_deref()),
+            None => activity::local_output(&dir, &from, to.as_deref()),
+        }
+    })
+    .await
+    .map_err(err)?
+}
+#[tauri::command]
+fn open_job(url: String) -> Result<()> {
+    if !activity::is_job_url(&url) {
+        return Err("Invalid job address".into());
+    }
+    platform::open_url(&url)
+}
+#[tauri::command]
 fn machine_labels() -> [&'static str; 3] {
     default_labels()
 }
@@ -1106,6 +1221,10 @@ fn main() {
             sync_labels,
             workflow_requirements,
             machine_labels,
+            runner_job,
+            link_history,
+            step_output,
+            open_job,
             runner_action,
             logs,
             auth_status,

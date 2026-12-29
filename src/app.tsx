@@ -206,6 +206,27 @@ export function App() {
       .catch(() => {});
   }, [selectedId, signedIn]);
 
+  // Notes where each running job is on GitHub, so history can link to it later.
+  const unlinked = runners
+    .filter((r) => r.running && r.current_job && !r.current_link)
+    .map((r) => r.id)
+    .join("\n");
+  useEffect(() => {
+    if (!unlinked || !signedIn) return;
+    const look = () =>
+      unlinked
+        .split("\n")
+        .forEach((id) =>
+          invoke("runner_job", { id, running: true }).catch(() => {}),
+        );
+    const first = setTimeout(look, 3000);
+    const again = setInterval(look, 20_000);
+    return () => {
+      clearTimeout(first);
+      clearInterval(again);
+    };
+  }, [unlinked, signedIn]);
+
   /** Runs one change at a time and reports whether it worked. */
   const change = async (
     id: string,
@@ -515,6 +536,7 @@ export function App() {
               )
             }
             onSignIn={() => signIn()}
+            onError={setError}
           />
         ) : (
           <main className="page page-runner scroll">

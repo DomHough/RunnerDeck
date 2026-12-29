@@ -6,6 +6,7 @@ import {
   type Platform,
   type Runner,
 } from "./api";
+import { Activity } from "./activity";
 import { Console } from "./console";
 import { canRun, LabelChips, LabelPicker, useWorkflows } from "./labels";
 import { MODES } from "./new-runner";
@@ -28,6 +29,7 @@ export function RunnerPage({
   onAddLabel,
   onRemoveLabel,
   onSignIn,
+  onError,
 }: {
   runner: Runner;
   platform: Platform;
@@ -46,6 +48,7 @@ export function RunnerPage({
   onAddLabel: (text: string) => Promise<boolean>;
   onRemoveLabel: (label: string) => void;
   onSignIn: () => void;
+  onError: (error: string) => void;
 }) {
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState("");
@@ -128,7 +131,7 @@ export function RunnerPage({
               <span className="ink">{runner.jobs}</span>{" "}
               {runner.jobs === 1 ? "job" : "jobs"} completed
             </h2>
-            <JobTape jobs={runner.recent} total={runner.jobs} />
+            <JobTape jobs={runner.recent.slice(-24)} total={runner.jobs} />
           </section>
           <section>
             <h2 className="label">Labels</h2>
@@ -174,9 +177,19 @@ export function RunnerPage({
           </section>
         </div>
       )}
-      <div className="page-console">
-        <Console runner={runner} theme={theme} />
-      </div>
+      {runner.registered ? (
+        <Activity
+          runner={runner}
+          theme={theme}
+          signedIn={signedIn}
+          onSignIn={onSignIn}
+          onError={onError}
+        />
+      ) : (
+        <div className="activity">
+          <Console runner={runner} theme={theme} />
+        </div>
+      )}
     </main>
   );
 }

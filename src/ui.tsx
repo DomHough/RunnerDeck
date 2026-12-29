@@ -24,6 +24,7 @@ const PATHS = {
   check: ["M3.5 8.5l3 3 6-7"],
   close: ["M4 4l8 8", "M12 4l-8 8"],
   down: ["M4 6.5l4 4 4-4"],
+  right: ["M6.5 4l4 4-4 4"],
   external: ["M9 3h4v4", "M13 3 7.5 8.5", "M11 9.5V13H3V5h3.5"],
   warning: ["M8 2.8 14 13H2z", "M8 6.8v2.4", "M8 11.2v.1"],
   clear: ["M3 4h10", "M3 8h6", "M3 12h4", "M10.5 9.5l3 3", "M13.5 9.5l-3 3"],
@@ -407,7 +408,7 @@ export function Chip({
   );
 }
 
-const RESULTS: Record<string, "ok" | "fail" | "cancel"> = {
+export const RESULTS: Record<string, "ok" | "fail" | "cancel"> = {
   Succeeded: "ok",
   SucceededWithIssues: "ok",
   Failed: "fail",

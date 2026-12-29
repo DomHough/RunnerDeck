@@ -197,22 +197,32 @@ pub fn remove_label(repo: &str, runner_id: u64, label: &str) -> Result<Value> {
     api(Method::DELETE, &label_endpoint(repo, runner_id, label)?)
 }
 pub fn blob(repo: &str, sha: &str) -> Result<String> {
+    text(
+        &format!("repos/{repo}/git/blobs/{sha}"),
+        "application/vnd.github.raw+json",
+        1024 * 1024,
+    )
+}
+/// A finished job's whole log. GitHub answers with a redirect to storage, which gets no token.
+pub fn job_log(repo: &str, job: u64) -> Result<String> {
+    text(
+        &format!("repos/{repo}/actions/jobs/{job}/logs"),
+        "application/vnd.github+json",
+        64 * 1024 * 1024,
+    )
+}
+fn text(endpoint: &str, accept: &str, limit: u64) -> Result<String> {
     use std::io::Read;
     let response = client()?
-        .get(format!(
-            "https://api.github.com/repos/{repo}/git/blobs/{sha}"
-        ))
-        .header("Accept", "application/vnd.github.raw+json")
+        .get(format!("https://api.github.com/{endpoint}"))
+        .header("Accept", accept)
         .header("X-GitHub-Api-Version", "2022-11-28")
         .bearer_auth(access_token()?)
         .send()
         .and_then(|r| r.error_for_status())
         .map_err(http_error)?;
     let mut text = Vec::new();
-    response
-        .take(1024 * 1024)
-        .read_to_end(&mut text)
-        .map_err(err)?;
+    response.take(limit).read_to_end(&mut text).map_err(err)?;
     Ok(String::from_utf8_lossy(&text).into_owned())
 }
 pub fn repositories() -> Result<Vec<String>> {
