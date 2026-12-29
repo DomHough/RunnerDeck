@@ -58,11 +58,15 @@ export function useWorkflows(repo: string, signedIn: boolean): Workflows {
 
 // Labels that describe a kind of machine. Adding one that isn't this machine's would be untrue.
 const MACHINE = ["Linux", "Windows", "macOS", "X64", "X86", "ARM", "ARM64"];
-const has = (labels: string[], label: string) =>
+export const has = (labels: string[], label: string) =>
   labels.some((other) => sameLabel(other, label));
 
 /** GitHub only sends a job to a runner that has every label it asks for. */
-function check(item: Requirement, machine: string[], labels: string[]) {
+export function check(
+  item: Pick<Requirement, "labels" | "known">,
+  machine: string[],
+  labels: string[],
+) {
   const lacks = item.labels.filter(
     (label) => !has(machine, label) && !has(labels, label),
   );
@@ -73,6 +77,12 @@ function check(item: Requirement, machine: string[], labels: string[]) {
     wrong,
     ok: item.known && !lacks.length,
   };
+}
+
+/** For labels that describe another kind of machine: `Needs a Linux X64 machine`. */
+export function machineWords(wrong: string[]) {
+  const kind = MACHINE.filter((name) => has(wrong, name)).join(" ");
+  return `Needs ${/^[AX]/.test(kind) ? "an" : "a"} ${kind} machine`;
 }
 
 export function canRun(
@@ -146,13 +156,13 @@ function Need({
   onAdd: (label: string) => void;
 }) {
   const need = check(item, machine, labels);
-  const kind = MACHINE.filter((name) => has(need.wrong, name)).join(" ");
+  const kind = need.wrong.length ? machineWords(need.wrong) : "";
   const state = !item.known
     ? "Can’t tell from the file"
     : need.ok
       ? "Can run here"
       : kind
-        ? `Needs ${/^[AX]/.test(kind) ? "an" : "a"} ${kind} machine`
+        ? kind
         : need.missing.length === 1
           ? "Missing a label"
           : `Missing ${need.missing.length} labels`;

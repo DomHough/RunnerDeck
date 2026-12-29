@@ -10,6 +10,7 @@ import {
 } from "./api";
 import { Console } from "./console";
 import type { Theme } from "./theme";
+import { join, time, took } from "./time";
 import { Button, Icon, RESULTS, Segmented } from "./ui";
 
 type Mark = "done" | "fail" | "now" | "next" | "skip";
@@ -20,7 +21,7 @@ const MARK_WORDS: Record<Mark, string> = {
   next: "Waiting",
   skip: "Skipped",
 };
-function MarkIcon({ mark, label }: { mark: Mark; label: string }) {
+export function MarkIcon({ mark, label }: { mark: Mark; label: string }) {
   if (mark === "now")
     return (
       <svg
@@ -80,19 +81,6 @@ function MarkIcon({ mark, label }: { mark: Mark; label: string }) {
   );
 }
 
-const time = (text: string) => new Date(text.replace(" ", "T")).getTime();
-const two = (n: number) => String(n).padStart(2, "0");
-function took(from: string | null, to: string | number | null) {
-  if (!from || !to) return "";
-  const end = typeof to === "number" ? to : time(to);
-  const seconds = Math.max(0, Math.round((end - time(from)) / 1000));
-  if (Number.isNaN(seconds)) return "";
-  const minutes = Math.floor(seconds / 60);
-  if (!minutes) return `${seconds}s`;
-  return minutes < 60
-    ? `${minutes}m ${seconds % 60}s`
-    : `${Math.floor(minutes / 60)}h ${two(minutes % 60)}m`;
-}
 const relative = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
 function ago(from: string, now: number) {
   const minutes = Math.floor((now - time(from)) / 60_000);
@@ -101,9 +89,6 @@ function ago(from: string, now: number) {
   if (minutes < 1440) return relative.format(-Math.floor(minutes / 60), "hour");
   return relative.format(-Math.floor(minutes / 1440), "day");
 }
-const join = (...parts: (string | null | undefined | false)[]) =>
-  parts.filter(Boolean).join(" · ");
-
 /** The runner's current job, or its last one, as GitHub reports it. */
 function useJob(runner: Runner, wanted: boolean) {
   const running = !!runner.current_job;

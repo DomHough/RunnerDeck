@@ -29,6 +29,7 @@ const PATHS = {
   warning: ["M8 2.8 14 13H2z", "M8 6.8v2.4", "M8 11.2v.1"],
   clear: ["M3 4h10", "M3 8h6", "M3 12h4", "M10.5 9.5l3 3", "M13.5 9.5l-3 3"],
   prompt: ["M3 4l4 4-4 4", "M8.5 12H13"],
+  list: ["M3 4h10", "M3 8h10", "M3 12h6"],
   question: ["M5.5 6a2.5 2.5 0 1 1 3.6 2.2c-.7.4-1.1.8-1.1 1.6", "M8 12.4v.1"],
 };
 export type IconName = keyof typeof PATHS;
