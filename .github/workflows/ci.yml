@@ -3,10 +3,28 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  push:
+    branches: [main]
 permissions:
   contents: read
 jobs:
+  mac:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, macOS, ARM64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
   check:
+    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main' || vars.RUNNERDECK_HOSTED == 'true'
     strategy:
       fail-fast: false
       matrix:

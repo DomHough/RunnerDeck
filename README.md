@@ -43,9 +43,15 @@ The public OAuth Client ID is in `src-tauri/oauth-client-id.txt`. The OAuth app 
 - Existing standard GitHub runners under the same `owner/repo/runner-name` directory layout are discovered when their repository URL and runner name match the directory. Stop externally launched foreground runners before adopting them.
 - **Remove** stops and unregisters the runner and deletes its local installation and jobs workspace after you type its name. OS-level service logs may be retained.
 
+## GitHub Actions runners
+
+Pushes to `main` and manual CI runs on `main` use a trusted runner labelled `self-hosted`, `macOS`, and `ARM64`. Pull requests and manual CI on other branches use GitHub-hosted machines. If hosted minutes are unavailable, those checks will fail before starting. Keep the release machine restricted to trusted code because it signs updates.
+
+Install Xcode command line tools, rustup and the GitHub CLI on the Mac and put them on the runner service’s PATH. The workflows set up Node 22 and add both Rust targets. The Mac builds both macOS packages, including the Intel cross-build. Set the repository Actions variable `RUNNERDECK_HOSTED` to `true` to also run hosted cross-platform CI on main and include the Windows and Linux builds in releases. When enabled, both must succeed before publication.
+
 ## Release channels
 
-Feature branches merged into `main` publish a development prerelease with a version such as `v0.1.1-dev.12`. CI generates native Apple Silicon and Intel macOS archives, a Windows x64 NSIS installer, and Linux x64 Debian/AppImage packages. Use Conventional Commit PR titles (`feat: add runner import`, `fix: preserve logs`) so Release Please can determine the next stable version and changelog.
+Feature branches merged into `main` publish a development prerelease with a version such as `v0.1.1-dev.12`. Releases include Apple Silicon and Intel macOS archives. With hosted builds enabled, they also include a Windows x64 NSIS installer and Linux x64 Debian/AppImage packages. Use Conventional Commit PR titles (`feat: add runner import`, `fix: preserve logs`) so Release Please can determine the next stable version and changelog.
 
 Release Please maintains its production release branch and pull request (`release-please--branches--main`, with a component suffix if applicable). Merge that release PR into `main` to publish a production release. The release workflow publishes the stable draft only after all application builds succeed.
 
