@@ -212,7 +212,7 @@ fn script(dir: &Path, name: &str, args: &[&str], secret: Option<&str>) -> Result
         Err(format!("{name} failed: {}", message.trim()))
     }
 }
-use platform::{pid_matches, service_label, service_running};
+use platform::{pid_matches, service_running};
 fn settings() -> Result<Settings> {
     let path = state_dir()?.join("settings.json");
     if path.exists() {

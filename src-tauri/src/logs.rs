@@ -6,7 +6,7 @@ pub(super) fn log_paths(dir: &Path) -> BTreeMap<String, PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let labels = fs::read_to_string(dir.join(".runnerdeck-services")).unwrap_or_default();
-        let current = service_label(dir).unwrap_or_default();
+        let current = platform::service_label(dir).unwrap_or_default();
         if let Ok(home) = home() {
             for label in labels.lines().chain(std::iter::once(current.as_str())) {
                 if !label.starts_with("actions.runner.") || !safe_part(label) {
@@ -43,7 +43,7 @@ pub(super) fn log_paths(dir: &Path) -> BTreeMap<String, PathBuf> {
 }
 #[cfg(not(windows))]
 pub(super) fn remember_service(dir: &Path) -> Result<()> {
-    if let Some(label) = service_label(dir) {
+    if let Some(label) = platform::service_label(dir) {
         let path = dir.join(".runnerdeck-services");
         let old = fs::read_to_string(&path).unwrap_or_default();
         if !old.lines().any(|v| v == label) {
