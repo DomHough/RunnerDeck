@@ -81,7 +81,7 @@ export function useQueue(
   };
 }
 
-type Pending = { name: string; repo: string; batch: Batch };
+export type Pending = { name: string; repo: string; batch: Batch };
 type Fix = { label: string; run: () => void };
 type Entry = {
   job: Waiting;
@@ -98,14 +98,28 @@ const either = (names: string[]) =>
       ? `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}`
       : names[0];
 
-/** Works out who can take a job, or what stands in the way. */
+/** What it takes to work out who can take a job. */
+export type QueueContext = {
+  runners: Runner[];
+  pending: Pending[];
+  machine: string[];
+  busy: boolean;
+  onStart: (runner: Runner) => void;
+  onAddLabels: (runner: Runner, labels: string[]) => void;
+};
+/** Waiting jobs, oldest first, and what each one waits for. */
+export function sortQueue(jobs: Waiting[] | undefined, context: QueueContext) {
+  const entries = [...(jobs ?? [])]
+    .sort((a, b) => (a.since ?? "").localeCompare(b.since ?? ""))
+    .map((job) => sort(job, context));
+  return {
+    stuck: entries.filter((entry) => entry.stuck),
+    waiting: entries.filter((entry) => !entry.stuck),
+  };
+}
 function sort(
   job: Waiting,
-  runners: Runner[],
-  pending: Pending[],
-  machine: string[],
-  onStart: (runner: Runner) => void,
-  onAddLabels: (runner: Runner, labels: string[]) => void,
+  { runners, pending, machine, onStart, onAddLabels }: QueueContext,
 ): Entry {
   const need = (labels: string[]) =>
     check({ labels: job.labels, known: true }, machine, labels);
@@ -250,54 +264,28 @@ function Row({
   );
 }
 
-export function QueuePage({
-  state,
-  runners,
-  pending,
-  machine,
-  signedIn,
+export function QueueRow({
+  entry: { job, say, fix, stuck },
   busy,
-  onStart,
-  onAddLabels,
-  onDuplicate,
-  onShow,
-  onSignIn,
-  onError,
+  now,
+  onOpen,
 }: {
-  state: QueueState;
-  runners: Runner[];
-  pending: Pending[];
-  machine: string[];
-  signedIn: boolean;
+  entry: Entry;
   busy: boolean;
-  onStart: (runner: Runner) => void;
-  onAddLabels: (runner: Runner, labels: string[]) => void;
-  onDuplicate: (runner: Runner) => void;
-  onShow: (runner: Runner) => void;
-  onSignIn: () => void;
-  onError: (error: string) => void;
+  now: number;
+  onOpen: (url: string) => void;
 }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
-  const openUrl = (url: string) =>
-    void invoke("open_job", { url }).catch((e) => onError(message(e)));
-  const { queue, error, refresh } = state;
-  const entries = [...(queue?.jobs ?? [])]
-    .sort((a, b) => (a.since ?? "").localeCompare(b.since ?? ""))
-    .map((job) => sort(job, runners, pending, machine, onStart, onAddLabels));
-  const stuck = entries.filter((entry) => entry.stuck);
-  const waiting = entries.filter((entry) => !entry.stuck);
-  const working = runners.filter((r) => r.running && r.current_job);
-  // Several jobs behind one runner could run side by side on a second one.
-  const alone = waiting.flatMap((entry) => entry.only ?? []);
-  const bottleneck = alone.find((r) => alone.filter((o) => o === r).length > 1);
-  const row = ({ job, say, fix }: Entry, icon: React.ReactNode) => (
+  return (
     <Row
-      key={job.link.url}
-      icon={icon}
+      icon={
+        stuck ? (
+          <span className="warn-mark">
+            <Icon name="warning" />
+          </span>
+        ) : (
+          <MarkIcon mark="next" label="Waiting" />
+        )
+      }
       name={job.name}
       from={join(job.link.workflow, job.link.branch, job.repo)}
       say={say}
@@ -305,9 +293,57 @@ export function QueuePage({
       fixDisabled={busy}
       time={took(job.since, now)}
       url={job.link.url}
-      onOpen={openUrl}
+      onOpen={onOpen}
     />
   );
+}
+/** The time, kept current while a page shows how long things take. */
+export function useNow() {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return now;
+}
+
+export function QueuePage({
+  state,
+  context,
+  signedIn,
+  onDuplicate,
+  onShow,
+  onSignIn,
+  onError,
+}: {
+  state: QueueState;
+  context: QueueContext;
+  signedIn: boolean;
+  onDuplicate: (runner: Runner) => void;
+  onShow: (runner: Runner) => void;
+  onSignIn: () => void;
+  onError: (error: string) => void;
+}) {
+  const now = useNow();
+  const openUrl = (url: string) =>
+    void invoke("open_job", { url }).catch((e) => onError(message(e)));
+  const { queue, error, refresh } = state;
+  const { stuck, waiting } = sortQueue(queue?.jobs, context);
+  const { runners, busy } = context;
+  const working = runners.filter((r) => r.running && r.current_job);
+  // Several jobs behind one runner could run side by side on a second one.
+  const alone = waiting.flatMap((entry) => entry.only ?? []);
+  const bottleneck = alone.find((r) => alone.filter((o) => o === r).length > 1);
+  const rows = (entries: Entry[]) =>
+    entries.map((entry) => (
+      <QueueRow
+        key={entry.job.link.url}
+        entry={entry}
+        busy={busy}
+        now={now}
+        onOpen={openUrl}
+      />
+    ));
   return (
     <main className="page scroll">
       <div className="queue">
@@ -345,14 +381,7 @@ export function QueuePage({
             title="Can’t run yet"
             note="No runner of yours can take these as things are."
           >
-            {stuck.map((entry) =>
-              row(
-                entry,
-                <span className="queue-warn">
-                  <Icon name="warning" />
-                </span>,
-              ),
-            )}
+            {rows(stuck)}
           </Section>
         )}
         {waiting.length > 0 && (
@@ -360,9 +389,7 @@ export function QueuePage({
             title="Waiting"
             note="Oldest first. GitHub decides the final order."
           >
-            {waiting.map((entry) =>
-              row(entry, <MarkIcon mark="next" label="Waiting" />),
-            )}
+            {rows(waiting)}
           </Section>
         )}
         {bottleneck && (
@@ -377,7 +404,7 @@ export function QueuePage({
             </Button>
           </div>
         )}
-        {signedIn && !error && !entries.length && (
+        {signedIn && !error && !stuck.length && !waiting.length && (
           <p className="body soft" role="status">
             {!queue
               ? "Checking GitHub for waiting jobs…"

@@ -1,7 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 
 /** Where a job is on GitHub. */
-export type JobLink = { url: string; workflow: string; branch: string };
+export type JobLink = {
+  url: string;
+  workflow: string;
+  branch: string;
+  /** When GitHub queued it. */
+  queued: string | null;
+};
 export type Finished = {
   at: string;
   name: string;
@@ -19,6 +25,7 @@ export type Step = {
 };
 export type Job = {
   name: string;
+  created_at: string | null;
   status: string;
   conclusion: string | null;
   started_at: string | null;
@@ -92,6 +99,8 @@ export type LogChunk = { source: string; offset: number; data: string };
 /** One set of labels a workflow file asks for. `known` is false when it is only decided at run time. */
 export type Requirement = {
   file: string;
+  /** The workflow's name as GitHub shows it on its jobs. */
+  name: string;
   jobs: string[];
   labels: string[];
   known: boolean;

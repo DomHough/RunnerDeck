@@ -276,12 +276,12 @@ function Count({
 /** What the form starts with, when it isn't empty. */
 export type Prefill = {
   title: string;
-  hint: string;
+  hint?: string;
   repo: string;
-  name: string;
-  count: number;
-  labels: string[];
-  service: boolean;
+  name?: string;
+  count?: number;
+  labels?: string[];
+  service?: boolean;
 };
 
 export function NewRunner({
@@ -334,7 +334,7 @@ export function NewRunner({
     <main className="page scroll">
       <div className="stack gap-1 new-title">
         <h1 className="page-title wrap">{prefill?.title ?? "New runner"}</h1>
-        {prefill && <p className="small soft">{prefill.hint}</p>}
+        {prefill?.hint && <p className="small soft">{prefill.hint}</p>}
       </div>
       <div className="new">
         <form

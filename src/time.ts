@@ -2,20 +2,31 @@
 export const time = (text: string) =>
   new Date(text.replace(" ", "T")).getTime();
 const two = (n: number) => String(n).padStart(2, "0");
-/** `4m 17s`, or nothing when either end is unknown. */
+/** `4m 17s` */
+export function span(seconds: number) {
+  const minutes = Math.floor(seconds / 60);
+  if (!minutes) return `${Math.round(seconds)}s`;
+  return minutes < 60
+    ? `${minutes}m ${Math.floor(seconds % 60)}s`
+    : `${Math.floor(minutes / 60)}h ${two(minutes % 60)}m`;
+}
+/** Seconds between two times. Undefined when either is unknown. */
+export function between(
+  from: string | null | undefined,
+  to: string | number | null | undefined,
+) {
+  if (!from || !to) return undefined;
+  const end = typeof to === "number" ? to : time(to);
+  // Clocks of two computers can disagree a little.
+  const seconds = Math.max(0, Math.round((end - time(from)) / 1000));
+  return Number.isNaN(seconds) ? undefined : seconds;
+}
 export function took(
   from: string | null | undefined,
   to: string | number | null,
 ) {
-  if (!from || !to) return "";
-  const end = typeof to === "number" ? to : time(to);
-  const seconds = Math.max(0, Math.round((end - time(from)) / 1000));
-  if (Number.isNaN(seconds)) return "";
-  const minutes = Math.floor(seconds / 60);
-  if (!minutes) return `${seconds}s`;
-  return minutes < 60
-    ? `${minutes}m ${seconds % 60}s`
-    : `${Math.floor(minutes / 60)}h ${two(minutes % 60)}m`;
+  const seconds = between(from, to);
+  return seconds === undefined ? "" : span(seconds);
 }
 
 export const join = (...parts: (string | null | undefined | false)[]) =>

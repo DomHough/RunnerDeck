@@ -160,6 +160,7 @@ const linkOf = (job: Job): JobLink => ({
   url: job.html_url,
   workflow: job.workflow_name ?? "",
   branch: job.head_branch ?? "",
+  queued: job.created_at,
 });
 
 /** The output of one step: nearly live while the job runs, from GitHub once it has ended. */
@@ -459,6 +460,31 @@ function History({
 type Tab = "job" | "history" | "output";
 // Runners whose older jobs were looked up since RunnerDeck started, up to which job.
 const lookedUp = new Map<string, string>();
+/** Finds jobs on GitHub that finished while RunnerDeck wasn't there to see them. */
+export function useHistoryLinks(runners: Runner[], signedIn: boolean) {
+  const wanted = runners.flatMap((runner) => {
+    const last = runner.recent[runner.recent.length - 1] as
+      Finished | undefined;
+    const before = lookedUp.get(runner.id);
+    // Once for what is already there, then only for a new job that was missed.
+    return !last ||
+      runner.recent.every((job) => job.link) ||
+      before === last.at ||
+      (before && last.link)
+      ? []
+      : [{ id: runner.id, at: last.at }];
+  });
+  useEffect(() => {
+    if (!signedIn || !wanted.length) return;
+    const timer = setTimeout(() => {
+      for (const { id, at } of wanted) {
+        lookedUp.set(id, at);
+        invoke("link_history", { id }).catch(() => lookedUp.delete(id));
+      }
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [signedIn, JSON.stringify(wanted)]);
+}
 
 export function Activity({
   runner,
@@ -490,20 +516,7 @@ export function Activity({
     return () => clearInterval(timer);
   }, [ticking]);
 
-  const gaps = runner.recent.some((each) => !each.link);
-  useEffect(() => {
-    if (!signedIn || !gaps || !last) return;
-    const before = lookedUp.get(runner.id);
-    // Once for what is already there, then only for a new job that was missed.
-    if (before === last.at || (before && last.link)) return;
-    const timer = setTimeout(() => {
-      lookedUp.set(runner.id, last.at);
-      invoke("link_history", { id: runner.id }).catch(() =>
-        lookedUp.delete(runner.id),
-      );
-    }, 1500);
-    return () => clearTimeout(timer);
-  }, [runner.id, signedIn, gaps, last?.at, !last?.link]);
+  useHistoryLinks([runner], signedIn);
 
   const openUrl = (url: string) =>
     void invoke("open_job", { url }).catch((e) => onError(message(e)));

@@ -16,7 +16,8 @@ import {
 } from "./api";
 import { useInstalls } from "./installs";
 import { duplicateName, NewRunner, type Prefill } from "./new-runner";
-import { QueuePage, useQueue } from "./queue";
+import { QueuePage, useQueue, type QueueContext } from "./queue";
+import { RepoPage } from "./repo-page";
 import { RunnerPage } from "./runner-page";
 import { Settings } from "./settings";
 import { SetupPage } from "./setup-page";
@@ -32,7 +33,8 @@ import {
   TextField,
 } from "./ui";
 
-type Screen = "runner" | "queue" | "new" | "setup" | "settings" | "sign-in";
+type Screen =
+  "runner" | "repo" | "queue" | "new" | "setup" | "settings" | "sign-in";
 /** `offline` means GitHub couldn't be reached, which says nothing about being signed in. */
 type Auth =
   | { state: "checking" }
@@ -124,6 +126,7 @@ export function App() {
     key: 0,
   });
   const [setupId, setSetupId] = useState(0);
+  const [openRepo, setOpenRepo] = useState("");
   const [ask, setAsk] = useState<Ask>();
   const [typed, setTyped] = useState("");
   const [filter, setFilter] = useState("");
@@ -305,7 +308,11 @@ export function App() {
     open(`${repo}/${names[0]}`);
   });
   const { batches } = installs;
-  const queue = useQueue(runners, signedIn, screen === "queue");
+  const queue = useQueue(
+    runners,
+    signedIn,
+    screen === "queue" || screen === "repo",
+  );
   // Runners being set up have a row of their own until they are ready.
   const pending = batches.flatMap((batch) =>
     batch.names.slice(batch.done).map((name, i) => ({
@@ -334,6 +341,17 @@ export function App() {
       labels: labelsOf(r),
       service: r.service,
     });
+  const queueContext: QueueContext = {
+    runners,
+    pending,
+    machine,
+    busy: !!busy,
+    onStart: (r) => void act(r.id, "start").then(queue.refresh),
+    onAddLabels: (r, labels) =>
+      void change(r.id, "labels", () =>
+        invoke("add_runner_labels", { id: r.id, labels: labels.join(",") }),
+      ).then(queue.refresh),
+  };
   const editSetup = (batch: Batch) => {
     installs.drop(batch.id);
     openForm({
@@ -393,6 +411,9 @@ export function App() {
       [...shown, ...shownPending].map((r) => [r.repo.toLowerCase(), r.repo]),
     ).values(),
   ];
+  // Its last runner can be removed while it is open.
+  const showRepo =
+    screen === "repo" && used.some((r) => sameLabel(r.repo, openRepo));
   const setup = batches.find((batch) => batch.id === setupId);
   const failedSetup = batches.find((batch) => batch.error);
   const others = (except?: string) => [
@@ -491,7 +512,24 @@ export function App() {
         <nav className="rail-list scroll" aria-label="Runners">
           {repos.map((repo) => (
             <div key={repo}>
-              <h2 className="code-small soft wrap">{repo}</h2>
+              <h2>
+                <button
+                  type="button"
+                  className="repo-head code-small"
+                  title="Open repository page"
+                  aria-current={
+                    screen === "repo" && sameLabel(openRepo, repo)
+                      ? "page"
+                      : undefined
+                  }
+                  onClick={() => {
+                    setOpenRepo(repo);
+                    setScreen("repo");
+                  }}
+                >
+                  {repo}
+                </button>
+              </h2>
               {shown
                 .filter((r) => sameLabel(r.repo, repo))
                 .map((r) => (
@@ -533,26 +571,26 @@ export function App() {
       </aside>
       {(screen === "new" ||
         screen === "queue" ||
+        showRepo ||
         (screen === "setup" && setup)) && (
         <div className="page-slot">
           {failure && <div className="page-notice">{failure}</div>}
-          {screen === "queue" ? (
+          {showRepo ? (
+            <RepoPage
+              key={openRepo}
+              repo={openRepo}
+              queue={queue}
+              context={queueContext}
+              signedIn={signedIn}
+              onNew={() => openForm({ title: "New runner", repo: openRepo })}
+              onShow={(r) => open(r.id)}
+              onError={setError}
+            />
+          ) : screen === "queue" ? (
             <QueuePage
               state={queue}
-              runners={runners}
-              pending={pending}
-              machine={machine}
+              context={queueContext}
               signedIn={signedIn}
-              busy={!!busy}
-              onStart={(r) => void act(r.id, "start").then(queue.refresh)}
-              onAddLabels={(r, labels) =>
-                void change(r.id, "labels", () =>
-                  invoke("add_runner_labels", {
-                    id: r.id,
-                    labels: labels.join(","),
-                  }),
-                ).then(queue.refresh)
-              }
               onDuplicate={duplicate}
               onShow={(r) => open(r.id)}
               onSignIn={() => signIn("queue")}
@@ -599,7 +637,9 @@ export function App() {
           onClose={() => setScreen("runner")}
         />
       )}
-      {(screen === "runner" || (screen === "setup" && !setup)) &&
+      {(screen === "runner" ||
+        (screen === "setup" && !setup) ||
+        (screen === "repo" && !showRepo)) &&
         (runner ? (
           <RunnerPage
             key={runner.id}

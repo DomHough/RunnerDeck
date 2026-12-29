@@ -9,6 +9,8 @@ const MAX_VARIANTS: usize = 64;
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Requirement {
     file: String,
+    /// The workflow's name as GitHub shows it on its jobs.
+    name: String,
     jobs: Vec<String>,
     /// GitHub only sends the job to a runner that has every one of these.
     labels: Vec<String>,
@@ -59,9 +61,12 @@ pub fn requirements(repo: &str) -> Result<Vec<Requirement>> {
 }
 
 fn parse(file: &str, text: &str) -> Vec<Requirement> {
+    // GitHub uses the path for a workflow without a name.
+    let path = format!(".github/workflows/{file}");
     let unreadable = || {
         vec![Requirement {
             file: file.into(),
+            name: path.clone(),
             jobs: Vec::new(),
             labels: Vec::new(),
             known: false,
@@ -70,6 +75,10 @@ fn parse(file: &str, text: &str) -> Vec<Requirement> {
     let Ok(workflow) = serde_yaml_ng::from_str::<Value>(text).map_err(err) else {
         return unreadable();
     };
+    let name = workflow
+        .get("name")
+        .and_then(Value::as_str)
+        .map_or(path.clone(), str::to_owned);
     let Some(jobs) = workflow.get("jobs").and_then(Value::as_mapping) else {
         return unreadable();
     };
@@ -102,6 +111,7 @@ fn parse(file: &str, text: &str) -> Vec<Requirement> {
                 Some(other) => other.jobs.push(id.into()),
                 None => found.push(Requirement {
                     file: file.into(),
+                    name: name.clone(),
                     jobs: vec![id.into()],
                     labels,
                     known,
@@ -268,6 +278,13 @@ jobs:
                 known(&["gpu"], &["gpu"]),
             ]
         );
+    }
+
+    #[test]
+    fn names_workflows_as_github_does() {
+        let job = "jobs:\n  a: { runs-on: mac-mini }\n";
+        assert_eq!(parse("ci.yml", &format!("name: CI\n{job}"))[0].name, "CI");
+        assert_eq!(parse("ci.yml", job)[0].name, ".github/workflows/ci.yml");
     }
 
     #[test]

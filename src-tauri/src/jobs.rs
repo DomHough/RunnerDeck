@@ -175,6 +175,7 @@ mod tests {
             url: format!("https://github.com/o/r/actions/runs/1/job/{id}"),
             workflow: "CI".into(),
             branch: "main".into(),
+            queued: None,
         };
         let mut history = History::default();
         let read = |history: &mut History, line: &str| {
