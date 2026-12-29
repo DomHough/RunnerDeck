@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1](https://github.com/DomHough/RunnerDeck/compare/v1.0.0...v1.0.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* protect runner operations and validate releases across platforms ([#13](https://github.com/DomHough/RunnerDeck/issues/13)) ([3464891](https://github.com/DomHough/RunnerDeck/commit/3464891bc725eb55483c0afb86fa1e7953b392e2))
+
 ## [1.0.0](https://github.com/DomHough/RunnerDeck/releases/tag/v1.0.0) (2026-12-29)
 
 
