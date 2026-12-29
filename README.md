@@ -19,7 +19,7 @@ One runner is straightforward to [set up by hand](https://docs.github.com/en/act
 | Diagnose a queued job | Compare the workflow’s `runs-on` labels with each runner’s labels and status. | Open **Queue** to see which local runners match, which are stopped and which labels are missing. |
 | Investigate a failed build | Switch between the job on GitHub and the runner’s local logs. | Select a runner to inspect job steps, recent history and local output in one window. |
 
-For example, if a job requests `[self-hosted, macOS, ARM64]`, an idle Intel Mac won’t match. **Queue** can show you that the matching Apple silicon runner is stopped, so you know which one to start. GitHub still decides where the job runs.
+For example, a job requests `[self-hosted, runnerdeck-demo]`. One runner is idle but lacks `runnerdeck-demo`. Another has the label but is stopped. **Queue** shows the difference so you know which runner to start. GitHub still decides where the job runs.
 
 ## Requirements
 
