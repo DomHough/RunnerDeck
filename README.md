@@ -67,7 +67,18 @@ The public OAuth Client ID is in `src-tauri/oauth-client-id.txt`. The OAuth app 
 
 Use [Conventional Commits](https://www.conventionalcommits.org/) for every commit and PR title. For example, use `feat: add runner import` for a feature, `fix: preserve logs` for a fix or `feat!: change the configuration format` for a breaking change. Squash merge with the PR title. CI checks the titles and runs the frontend build and Rust tests on GitHub-hosted macOS (Apple Silicon and Intel), Windows and Ubuntu runners.
 
-Release Please updates the release PR on pushes to `main`. Review its changelog and version changes, then squash merge it to create a stable draft. All four builds must finish before the workflow publishes the installers, update signatures and checksums. If a job fails, rerun the failed jobs in the same run. For a development build, run **Release RunnerDeck** on `main` with the prerelease option selected.
+Release Please reads the commit type on `main` to decide whether to open or update a release PR.
+
+| Commit type | Release |
+| --- | --- |
+| `feat` | Minor |
+| `fix`, `perf`, `revert` | Patch |
+| `docs`, `test`, `ci`, `style`, `refactor`, `chore`, `build` | None |
+| Any type with `!` or a `BREAKING CHANGE:` footer | Major |
+
+Use `docs:` and `test:` for documentation and tests alone. Use `chore:` for routine dependency updates and `build:` for tooling. If a dependency update fixes a vulnerability in the app or a packaging change fixes installation, use `fix:`. Reserve `revert:` for undoing a shipped change.
+
+When a release PR is ready, review its changelog and version changes, then squash merge it to create a stable draft. All four builds must finish before the workflow publishes the installers, update signatures and checksums. If a job fails, rerun the failed jobs in the same run. For a development build, run **Release RunnerDeck** on `main` with the prerelease option selected.
 
 **Settings** checks for updates when you open it. Click **Update and restart** to install one. RunnerDeck downloads the matching macOS app, Windows NSIS installer, Linux AppImage or Debian package, verifies its signature and version, installs it and restarts. The OS may ask for administrator approval. Production is the default. Enable **Developer releases** to include prereleases. Older builds need one manual upgrade to get the updater. Releases without a matching signed package offer a manual download.
 

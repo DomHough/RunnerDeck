@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.0.0](https://github.com/DomHough/RunnerDeck/compare/v0.1.0...v1.0.0) (2026-12-29)
+## [1.0.0](https://github.com/DomHough/RunnerDeck/releases/tag/v1.0.0) (2026-12-29)
 
 
 ### Features
