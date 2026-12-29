@@ -2,6 +2,20 @@
 
 A desktop manager for repository-level GitHub Actions self-hosted runners on macOS, Windows and Linux. RunnerDeck uses Tauri, Rust, React and xterm.js.
 
+## Download RunnerDeck
+
+Choose a package from the [latest stable release](https://github.com/DomHough/RunnerDeck/releases/latest).
+
+| Platform | Download | Installation |
+| --- | --- | --- |
+| macOS · Apple Silicon | [RunnerDeck-arm64.zip](https://github.com/DomHough/RunnerDeck/releases/latest/download/RunnerDeck-arm64.zip) | Unzip and move RunnerDeck to Applications. |
+| macOS · Intel | [RunnerDeck-x64.zip](https://github.com/DomHough/RunnerDeck/releases/latest/download/RunnerDeck-x64.zip) | Unzip and move RunnerDeck to Applications. |
+| Windows · x64 | [RunnerDeck-windows-x64-setup.exe](https://github.com/DomHough/RunnerDeck/releases/latest/download/RunnerDeck-windows-x64-setup.exe) | Run the installer. WebView2 is required. |
+| Ubuntu · x64 | [RunnerDeck-linux-x64.deb](https://github.com/DomHough/RunnerDeck/releases/latest/download/RunnerDeck-linux-x64.deb) | Run `sudo apt install ./RunnerDeck-linux-x64.deb`. |
+| Linux · x64 | [RunnerDeck-linux-x64.AppImage](https://github.com/DomHough/RunnerDeck/releases/latest/download/RunnerDeck-linux-x64.AppImage) | Run `chmod +x RunnerDeck-linux-x64.AppImage`, then launch the file. |
+
+Linux packages are built on Ubuntu 24.04. Older distributions may lack required libraries. macOS builds are ad-hoc signed without notarization and Windows installers are unsigned, so you may see an OS security warning. Compare the download's SHA-256 hash with [SHA256SUMS](https://github.com/DomHough/RunnerDeck/releases/latest/download/SHA256SUMS). The `.sig` and `.app.tar.gz` files are for the in-app updater.
+
 ## Build locally
 
 Install Node.js 22 or newer and Rust via rustup. Platform prerequisites are listed in the [Tauri installation guide](https://v2.tauri.app/start/prerequisites/).
@@ -25,7 +39,7 @@ For a local macOS application bundle specifically, run `npm run tauri build -- -
 
 ## GitHub sign-in
 
-The first launch opens **Connect GitHub** with a device code. Click **Open GitHub**, enter the code in your browser and authorize the app. If you skip this, use **Connect GitHub** later from the main window or Settings. RunnerDeck uses the OAuth Device Flow and the direct GitHub REST API. The app requests the `repo` scope to administer repository-level runners and read private releases. Tokens stay in the system credential store (Keychain, Windows Credential Manager or Secret Service) and are never passed to the webview. If the credential store is unavailable, the session remains in memory and must be reauthorized after the app quits. You can sign out in Settings.
+The first launch opens **Connect GitHub** with a device code. Click **Open GitHub**, enter the code in your browser and authorize the app. If you skip this, use **Connect GitHub** later from the main window or Settings. RunnerDeck uses the OAuth Device Flow and the direct GitHub REST API. The app requests the `repo` scope to administer runners on public and private repositories. Tokens stay in the system credential store (Keychain, Windows Credential Manager or Secret Service) and are never passed to the webview. If the credential store is unavailable, the session remains in memory and must be reauthorized after the app quits. You can sign out in Settings.
 
 The public OAuth Client ID is in `src-tauri/oauth-client-id.txt`. The OAuth app must have Device Flow enabled. Device Flow does not require a client secret in the desktop application.
 
@@ -49,19 +63,13 @@ The public OAuth Client ID is in `src-tauri/oauth-client-id.txt`. The OAuth app 
 - Existing standard GitHub runners under the same `owner/repo/runner-name` directory layout are discovered when their repository URL and runner name match the directory. Stop externally launched foreground runners before adopting them.
 - **Remove** stops and unregisters the runner and deletes its local installation and jobs workspace after you type its name. OS-level service logs may be retained.
 
-## GitHub Actions runners
+## Contributing and releases
 
-Pushes to `main` and manual CI runs on `main` use a trusted runner labelled `self-hosted`, `macOS`, and `ARM64`. Pull requests and manual CI on other branches use GitHub-hosted machines. If hosted minutes are unavailable, those checks will fail before starting. Keep the release machine restricted to trusted code because it signs updates.
+Use [Conventional Commits](https://www.conventionalcommits.org/) for every commit and PR title. For example, use `feat: add runner import` for a feature, `fix: preserve logs` for a fix or `feat!: change the configuration format` for a breaking change. Squash merge with the PR title. CI checks the titles and runs the frontend build and Rust tests on GitHub-hosted macOS (Apple Silicon and Intel), Windows and Ubuntu runners.
 
-Install Xcode command line tools, rustup and the GitHub CLI on the Mac and put them on the runner service’s PATH. The workflows set up Node 22 and add both Rust targets. The Mac builds both macOS packages, including the Intel cross-build. Set the repository Actions variable `RUNNERDECK_HOSTED` to `true` to also run hosted cross-platform CI on main and include the Windows and Linux builds in releases. When enabled, both must succeed before publication.
+Release Please updates the release PR on pushes to `main`. Review its changelog and version changes, then squash merge it to create a stable draft. All four builds must finish before the workflow publishes the installers, update signatures and checksums. If a job fails, rerun the failed jobs in the same run. For a development build, run **Release RunnerDeck** on `main` with the prerelease option selected.
 
-## Release channels
-
-Feature branches merged into `main` publish a development prerelease with a version such as `v0.1.1-dev.12`. Releases include Apple Silicon and Intel macOS archives. With hosted builds enabled, they also include a Windows x64 NSIS installer and Linux x64 Debian/AppImage packages. Use Conventional Commit PR titles (`feat: add runner import`, `fix: preserve logs`) so Release Please can determine the next stable version and changelog.
-
-Release Please maintains its production release branch and pull request (`release-please--branches--main`, with a component suffix if applicable). Merge that release PR into `main` to publish a production release. The release workflow publishes the stable draft only after all application builds succeed.
-
-Sign in to GitHub for access to this private repository. **Settings** checks for updates when you open it. Click **Update and restart** to install one. RunnerDeck downloads the matching macOS app, Windows NSIS installer, Linux AppImage or Debian package, verifies its signature and version, installs it and restarts. The OS may ask for administrator approval. Production is the default. Enable **Developer releases** to include prereleases. Older builds need one manual upgrade to get the updater. Releases without a matching signed package offer a manual download.
+**Settings** checks for updates when you open it. Click **Update and restart** to install one. RunnerDeck downloads the matching macOS app, Windows NSIS installer, Linux AppImage or Debian package, verifies its signature and version, installs it and restarts. The OS may ask for administrator approval. Production is the default. Enable **Developer releases** to include prereleases. Older builds need one manual upgrade to get the updater. Releases without a matching signed package offer a manual download.
 
 The release workflow signs the final packages with the GitHub Actions secret `RUNNERDECK_UPDATE_KEY` and uploads a matching `.sig` file for each. The public key is pinned in `src-tauri/tauri.conf.json`. Keep the private key backed up outside the repository. Changing the key requires a transition release signed with the previous key. These update signatures are separate from OS signing. macOS packages are ad-hoc signed and not notarized, and Windows installers lack Authenticode signatures.
 

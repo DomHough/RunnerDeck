@@ -1,35 +1,37 @@
 name: Release RunnerDeck
 on:
-  pull_request:
-    types: [closed]
+  push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      prerelease:
+        description: Build a development prerelease if no stable release is pending
+        type: boolean
+        default: false
 permissions:
-  contents: write
-  pull-requests: write
-  issues: write
+  contents: read
 concurrency:
   group: runnerdeck-release
   cancel-in-progress: false
 jobs:
   prepare:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true)
-    runs-on: [self-hosted, macOS, ARM64]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       channel: ${{ steps.version.outputs.channel }}
       sha: ${{ steps.version.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
+          persist-credentials: false
       - name: Prepare production release with Release Please
         id: release
-        uses: googleapis/release-please-action@v4
+        uses: googleapis/release-please-action@v5
         with:
           target-branch: main
           config-file: release-please-config.json
@@ -40,21 +42,17 @@ jobs:
           RELEASE_CREATED: ${{ steps.release.outputs.release_created }}
           RELEASE_TAG: ${{ steps.release.outputs.tag_name }}
           RELEASE_SHA: ${{ steps.release.outputs.sha }}
-          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
-          IS_DISPATCH: ${{ github.event_name == 'workflow_dispatch' }}
+          PRERELEASE: ${{ inputs.prerelease }}
         run: |
           if [[ "$RELEASE_CREATED" == true ]]; then
             echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
             echo "channel=prod" >> "$GITHUB_OUTPUT"
             echo "sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
-          elif [[ "$IS_DISPATCH" == false && "$HEAD_BRANCH" != release-please--* && "$HEAD_BRANCH" != release && "$HEAD_BRANCH" != release/* ]]; then
+          elif [[ "$PRERELEASE" == true ]]; then
             next=$(node -p 'const [a,b,c] = require("./package.json").version.split(".").map(Number); `${a}.${b}.${c+1}`')
             echo "tag=v${next}-dev.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
             echo "channel=dev" >> "$GITHUB_OUTPUT"
             echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          elif [[ "$IS_DISPATCH" == false ]]; then
-            echo "::error::Production releases must merge the Release Please release branch with its generated release metadata."
-            exit 1
           fi
   build:
     needs: prepare
@@ -63,38 +61,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos
+          - runner: macos-15
+            platform: macos
             arch: arm64
             target: aarch64-apple-darwin
             bundles: app
-          - platform: macos
+          - runner: macos-15-intel
+            platform: macos
             arch: x64
             target: x86_64-apple-darwin
             bundles: app
-    runs-on: [self-hosted, macOS, ARM64]
-    permissions:
-      contents: read
-    env:
-      RUNNERDECK_RELEASE_VERSION: ${{ needs.prepare.outputs.tag }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-          persist-credentials: false
-      - uses: ./.github/actions/package
-        with:
-          platform: ${{ matrix.platform }}
-          arch: ${{ matrix.arch }}
-          target: ${{ matrix.target }}
-          bundles: ${{ matrix.bundles }}
-          signing-key: ${{ secrets.RUNNERDECK_UPDATE_KEY }}
-  hosted:
-    needs: prepare
-    if: needs.prepare.outputs.tag != '' && vars.RUNNERDECK_HOSTED == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
           - runner: windows-2025
             platform: windows
             arch: x64
@@ -111,7 +87,7 @@ jobs:
     env:
       RUNNERDECK_RELEASE_VERSION: ${{ needs.prepare.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
@@ -123,11 +99,10 @@ jobs:
           bundles: ${{ matrix.bundles }}
           signing-key: ${{ secrets.RUNNERDECK_UPDATE_KEY }}
   publish:
-    needs: [prepare, build, hosted]
-    if: >-
-      !cancelled() && needs.build.result == 'success' &&
-      (needs.hosted.result == 'success' || needs.hosted.result == 'skipped')
-    runs-on: [self-hosted, macOS, ARM64]
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -135,20 +110,28 @@ jobs:
       SHA: ${{ needs.prepare.outputs.sha }}
       CHANNEL: ${{ needs.prepare.outputs.channel }}
     steps:
-      - name: Create a clean staging directory
-        run: mkdir -p "$RUNNER_TEMP/packages-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          path: ${{ runner.temp }}/packages-${{ github.run_id }}-${{ github.run_attempt }}
           pattern: runnerdeck-*
           merge-multiple: true
-      - name: Publish release assets
-        working-directory: ${{ runner.temp }}/packages-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Validate and publish the complete release
         run: |
+          for arch in arm64 x64; do
+            unzip -tq "RunnerDeck-$arch.zip"
+            tar -tzf "RunnerDeck-$arch.app.tar.gz" >/dev/null
+          done
+          for file in RunnerDeck-{arm64,x64}.app.tar.gz RunnerDeck-windows-x64-setup.exe RunnerDeck-linux-x64.{deb,AppImage}; do
+            test -s "$file"
+            test -s "$file.sig"
+          done
+          sha256sum RunnerDeck-* > SHA256SUMS
           if [[ "$CHANNEL" == dev ]] && ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --target "$SHA" --title "RunnerDeck $TAG" --prerelease --generate-notes
+            gh release create "$TAG" --target "$SHA" --title "RunnerDeck $TAG" --draft --prerelease --generate-notes
           fi
-          gh release upload "$TAG" RunnerDeck-* --clobber
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          gh release upload "$TAG" RunnerDeck-* SHA256SUMS --clobber
           if [[ "$CHANNEL" == prod ]]; then
-            gh release edit "$TAG" --draft=false --latest
+            gh release edit "$TAG" --title "RunnerDeck $TAG" --draft=false --latest
+          else
+            gh release edit "$TAG" --draft=false --prerelease --latest=false
           fi

@@ -19,17 +19,16 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/setup-node@v4
+    - uses: actions/setup-node@v7
       with:
         node-version: 22
-        # A self-hosted machine keeps npm's own cache. Sending it to GitHub and back takes minutes.
-        cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
+        cache: npm
     - name: Install Linux dependencies
       if: runner.os == 'Linux'
       shell: bash
       run: |
         sudo apt-get update
-        sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libdbus-1-dev libxdo-dev
+        sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libdbus-1-dev libxdo-dev libfuse2t64 file patchelf
     - run: npm ci
       shell: bash
     - name: Build native application
@@ -37,7 +36,8 @@ runs:
       run: |
         export RUNNERDECK_RELEASE_VERSION="${RUNNERDECK_RELEASE_VERSION#v}"
         rustup target add '${{ inputs.target }}'
-        npm run tauri build -- --config "{\"version\":\"$RUNNERDECK_RELEASE_VERSION\"}" --target '${{ inputs.target }}' --bundles '${{ inputs.bundles }}'
+        printf '{"version":"%s"}' "$RUNNERDECK_RELEASE_VERSION" > release-config.json
+        npm run tauri -- build --config "$PWD/release-config.json" --target '${{ inputs.target }}' --bundles '${{ inputs.bundles }}'
         rm -rf release-assets
         mkdir release-assets
         bundle='src-tauri/target/${{ inputs.target }}/release/bundle'
@@ -64,8 +64,9 @@ runs:
           npm run tauri -- signer sign --app-version "${RUNNERDECK_RELEASE_VERSION#v}" "$file"
           test -s "$file.sig"
         done
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: runnerdeck-${{ inputs.platform }}-${{ inputs.arch }}
         path: release-assets/RunnerDeck-*
         if-no-files-found: error
+        retention-days: 3
