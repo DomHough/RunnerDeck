@@ -1,98 +1,140 @@
 # RunnerDeck
 
-A desktop manager for repository-level GitHub Actions self-hosted runners on macOS, Windows and Linux. RunnerDeck uses Tauri, Rust, React and xterm.js.
+Run GitHub Actions jobs on your own Mac, Windows PC or Linux desktop. RunnerDeck installs GitHub’s official self-hosted runner, registers it with a repository and shows you what it’s doing. Manage several runners from one window, see why a job is waiting and follow a build down to the current step.
 
-## Download RunnerDeck
+[Download the latest release](https://github.com/DomHough/RunnerDeck/releases/latest) · [Requirements](#requirements) · [Install](#install) · [Set up a runner](#set-up-a-runner) · [Run a test job](#run-a-test-job) · [Troubleshooting](#troubleshooting)
 
-Choose a package from the [latest stable release](https://github.com/DomHough/RunnerDeck/releases/latest).
+![RunnerDeck showing four runners for a repository, one job waiting, and completion and failure counts by workflow](docs/images/repository.png)
 
-| Platform | Download | Installation |
+*Screenshots show the RunnerDeck interface with sample repositories and jobs.*
+
+## Requirements
+
+- **GitHub access.** Use a GitHub.com account with admin access to the repository. GitHub Actions and repository-level self-hosted runners must be allowed. RunnerDeck manages runners on this computer, scoped to individual repositories.
+- **A desktop that stays awake.** The runner needs [outbound HTTPS access to GitHub](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#communication-requirements) on port 443. Allow enough CPU, memory and disk space for each concurrent job and its workspace.
+- **Tools for your jobs.** Install whatever your workflows expect, such as Git, Docker or Xcode. You only need Rust and Node.js to [build RunnerDeck from source](CONTRIBUTING.md#build-locally) or if your jobs use them.
+
+> [!WARNING]
+> Workflows run code on your computer with the runner account’s permissions. [GitHub recommends private repositories for self-hosted runners](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners). Use a trusted repository and a dedicated machine or isolated environment. A pull request from a fork can put local files and credentials at risk.
+
+## Install
+
+| System | Download | What you need |
 | --- | --- | --- |
-| macOS · Apple Silicon | [RunnerDeck-arm64.zip](https://github.com/DomHough/RunnerDeck/releases/latest/download/RunnerDeck-arm64.zip) | Unzip and move RunnerDeck to Applications. |
-| macOS · Intel | [RunnerDeck-x64.zip](https://github.com/DomHough/RunnerDeck/releases/latest/download/RunnerDeck-x64.zip) | Unzip and move RunnerDeck to Applications. |
-| Windows · x64 | [RunnerDeck-windows-x64-setup.exe](https://github.com/DomHough/RunnerDeck/releases/latest/download/RunnerDeck-windows-x64-setup.exe) | Run the installer. WebView2 is required. |
-| Ubuntu · x64 | [RunnerDeck-linux-x64.deb](https://github.com/DomHough/RunnerDeck/releases/latest/download/RunnerDeck-linux-x64.deb) | Run `sudo apt install ./RunnerDeck-linux-x64.deb`. |
-| Linux · x64 | [RunnerDeck-linux-x64.AppImage](https://github.com/DomHough/RunnerDeck/releases/latest/download/RunnerDeck-linux-x64.AppImage) | Run `chmod +x RunnerDeck-linux-x64.AppImage`, then launch the file. |
+| [macOS](#macos) | [Apple Silicon ZIP](https://github.com/DomHough/RunnerDeck/releases/latest/download/RunnerDeck-arm64.zip) · [Intel ZIP](https://github.com/DomHough/RunnerDeck/releases/latest/download/RunnerDeck-x64.zip) | macOS 11 or later for the GitHub runner |
+| [Windows](#windows) | [x64 installer](https://github.com/DomHough/RunnerDeck/releases/latest/download/RunnerDeck-windows-x64-setup.exe) | 64-bit Windows 10 or 11 with [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) |
+| [Linux](#linux) | [x64 Debian package](https://github.com/DomHough/RunnerDeck/releases/latest/download/RunnerDeck-linux-x64.deb) · [x64 AppImage](https://github.com/DomHough/RunnerDeck/releases/latest/download/RunnerDeck-linux-x64.AppImage) | A Linux desktop compatible with the Ubuntu 24.04 build. Automatic startup requires a systemd user session. |
 
-Linux packages are built on Ubuntu 24.04. Older distributions may lack required libraries. macOS builds are ad-hoc signed without notarization and Windows installers are unsigned, so you may see an OS security warning. Compare the download's SHA-256 hash with [SHA256SUMS](https://github.com/DomHough/RunnerDeck/releases/latest/download/SHA256SUMS). The `.sig` and `.app.tar.gz` files are for the in-app updater.
+Download one package for your computer. The `.app.tar.gz` and `.sig` files are for automatic updates. macOS builds are ad-hoc signed and haven’t been notarized. Windows installers don’t have a publisher signature. These downloads may trigger security prompts.
 
-## Build locally
+<details>
+<summary>Verify your download before opening it</summary>
 
-Install Node.js 22 or newer and Rust via rustup. Platform prerequisites are listed in the [Tauri installation guide](https://v2.tauri.app/start/prerequisites/).
+Open [SHA256SUMS](https://github.com/DomHough/RunnerDeck/releases/latest/download/SHA256SUMS) from the same release. In your download folder, run the command for your file and compare the full hash with the entry for that filename. Letter case doesn’t matter. If the hashes differ, discard the file. A matching hash checks the download against the release, but doesn’t establish the publisher’s identity.
 
-- **macOS:** Xcode command-line tools (`xcode-select --install`).
-- **Windows:** Visual Studio C++ Build Tools and Microsoft Edge WebView2.
-- **Linux:** on Debian or Ubuntu, install `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libdbus-1-dev libxdo-dev` and the distribution's compiler tools. Runner service mode uses systemd. A Secret Service-compatible desktop keyring keeps GitHub sessions across restarts.
-
+**macOS · Terminal**
 ```sh
-npm ci
-npm run tauri dev
+shasum -a 256 RunnerDeck-arm64.zip
+# For Intel Macs
+shasum -a 256 RunnerDeck-x64.zip
 ```
 
-Build a native installable bundle on the target platform:
-
-```sh
-npm run tauri build
+**Windows · PowerShell**
+```powershell
+Get-FileHash .\RunnerDeck-windows-x64-setup.exe -Algorithm SHA256
 ```
 
-For a local macOS application bundle specifically, run `npm run tauri build -- --bundles app` and open `src-tauri/target/release/bundle/macos/RunnerDeck.app`. For unsigned local development builds, `codesign --force --sign - --timestamp=none src-tauri/target/release/bundle/macos/RunnerDeck.app` creates an ad-hoc signature.
+**Linux · Terminal**
+```sh
+sha256sum RunnerDeck-linux-x64.deb
+# For the AppImage
+sha256sum RunnerDeck-linux-x64.AppImage
+```
 
-## GitHub sign-in
+</details>
 
-The first launch opens **Connect GitHub** with a device code. Click **Open GitHub**, enter the code in your browser and authorize the app. If you skip this, use **Connect GitHub** later from the main window or Settings. RunnerDeck uses the OAuth Device Flow and the direct GitHub REST API. The app requests the `repo` scope to administer runners on public and private repositories. Tokens stay in the system credential store (Keychain, Windows Credential Manager or Secret Service) and are never passed to the webview. If the credential store is unavailable, the session remains in memory and must be reauthorized after the app quits. You can sign out in Settings.
+### macOS
 
-The public OAuth Client ID is in `src-tauri/oauth-client-id.txt`. The OAuth app must have Device Flow enabled. Device Flow does not require a client secret in the desktop application.
+1. Open **Apple menu → About This Mac**. Choose **Apple Silicon** if you see an Apple M-series chip or **Intel** if you see an Intel processor.
+2. Double-click the ZIP in Finder. Drag **RunnerDeck.app** into **Applications**, then open it.
+3. If macOS can’t verify the developer, check the download first. If you trust the source, follow [Apple’s instructions](https://support.apple.com/en-us/102445) under **System Settings → Privacy & Security → Open Anyway**. Stop if macOS reports malware or a damaged app.
 
-## Runner management
+### Windows
 
-- Click **New runner** and choose a repository you administer from the searchable list. The name is numbered for you (`repo-01`, `repo-02`) and can be changed. Add optional labels and choose whether the runner starts manually or automatically as a native service. Runners that start automatically start as soon as they are set up. RunnerDeck downloads and checksum-verifies the official GitHub runner package for your OS and CPU architecture.
-- Set **How many** to create up to 10 copies at once with the same labels and start setting. Names count up from the first one and skip names already in use. If one fails, the finished runners stay and **Try again** carries on with the rest.
-- Runners are set up in the background, one after another. They show in the sidebar while they install, and you can use other runners or register more meanwhile. Keep RunnerDeck open until they are ready.
-- **Duplicate** on a runner's page opens the form filled in with its repository, labels and start setting, and the next free number. Job history and files stay with the original.
-- GitHub sends a job only to a runner that has every label in the job's `runs-on`. RunnerDeck reads the repository's workflow files and shows which ones a runner can take, which labels it is missing, and which need a different kind of machine. Click a missing label to add it. Labels chosen while a workflow runs, and runner groups, can't be read from the file and are marked as such.
-- Add or remove custom labels on a registered runner at any time. The change is made on GitHub's existing registration, and labels changed on GitHub are picked up when you open the runner. The `self-hosted`, OS and architecture labels come from the runner itself and can't be removed.
-- Runners are grouped by repository. Each installation lives at `~/runners/owner/repo/runner-name` on macOS/Linux or `%USERPROFILE%\runners\owner\repo\runner-name` on Windows, supporting multiple runners per repository and avoiding collisions across owners.
-- Start or stop a runner from its page or the sidebar, which shows the job each runner is working on. RunnerDeck asks before anything that would cancel a running job. Foreground runners have no external Terminal window. Their stdout and stderr are captured to `runnerdeck.log`. They can continue running if the app quits and reconnect when RunnerDeck reopens.
-- On macOS, the official `svc.sh` installs a LaunchAgent. On Linux, RunnerDeck installs a systemd user service invoking the official `runsvc.sh`, starting at user login. On Windows the app uses the official runner's `config.cmd --runasservice`; Windows requires running RunnerDeck as Administrator for service configuration or mode changes, and service accounts may need additional permissions for jobs.
-- Switch between **Manually** and **Automatically** while stopped or running. A running runner restarts in its new mode. On Windows the runner registration must be removed and recreated to switch the official service setting, according to GitHub's runner lifecycle. Changing mode stops any active job, so switch when idle.
-- A runner's page follows its job: every step with its status and time, the output of the step under way, and a link to the job on GitHub. The output comes from the log the runner keeps on this computer while the job runs, and can lag because the runner writes it in blocks. Once the job has ended, a failed step's output is read from GitHub. Steps need a GitHub sign-in.
-- **History** lists the runner's last 100 jobs with result, workflow, branch, duration and time, each linked to GitHub. RunnerDeck looks in the repository's latest runs for jobs that finished while it was closed. Older ones can stay without a link.
-- **Queue** lists the jobs GitHub is holding for self-hosted runners in every repository that has one here: those a runner will take, and those none can take as things are, with a way to start the runner or add the label where that helps. GitHub decides the order, and a job that depends on another only appears once that one is done.
-- Click a repository's name in the sidebar for its page: jobs completed, the typical job and waiting time, its queue, its runners, and how often each workflow runs, fails and how long it takes. The numbers cover jobs done by the runners on this computer, and leave with a runner when it is removed. Times and workflows come from the last 100 jobs of each runner.
-- **Runner output** follows foreground output and native service logs. macOS uses LaunchAgent log files. Linux uses service stdout/stderr and the per-runner listener diagnostics. Windows uses per-runner listener diagnostics for Windows Services (console output from the native service is also available in the Application event log). The completed job counter and the job history persist across restarts and switches, covering all job outcomes reported by the runner. GitHub Actions workflow step logs remain available in GitHub's job view.
-- Existing standard GitHub runners under the same `owner/repo/runner-name` directory layout are discovered when their repository URL and runner name match the directory. Stop externally launched foreground runners before adopting them.
-- **Remove** stops and unregisters the runner and deletes its local installation and jobs workspace after you type its name. OS-level service logs may be retained.
+1. Run `RunnerDeck-windows-x64-setup.exe`. If Windows reports an unknown publisher, verify the file and its source before deciding whether to proceed. Leave SmartScreen enabled.
+2. Follow the installer and launch **RunnerDeck** from Start. If prompted for WebView2, install Microsoft’s Evergreen Runtime.
+3. For manual runners, use your regular account. To configure a Windows service or change startup mode, close RunnerDeck and choose **Run as administrator**. The service account needs access to the tools and files your jobs use.
 
-## Contributing and releases
+### Linux
 
-Use [Conventional Commits](https://www.conventionalcommits.org/) for every commit and PR title. For example, use `feat: add runner import` for a feature, `fix: preserve logs` for a fix or `feat!: change the configuration format` for a breaking change. Squash merge with the PR title. CI checks the titles and runs the frontend build and Rust tests on GitHub-hosted macOS (Apple Silicon and Intel), Windows and Ubuntu runners.
+Choose one format. Run these commands from the folder where you saved the download.
 
-Release Please reads the commit type on `main` to decide whether to open or update a release PR.
+**Ubuntu 24.04 and compatible Debian-based desktops** — install the package with APT so it can resolve dependencies, then open **RunnerDeck** from the applications menu.
 
-| Commit type | Release |
+```sh
+sudo apt install ./RunnerDeck-linux-x64.deb
+```
+
+**AppImage** — move the file to a permanent folder, open a terminal there and run it as your regular user.
+
+```sh
+chmod +x RunnerDeck-linux-x64.AppImage
+./RunnerDeck-linux-x64.AppImage
+```
+
+Some distributions need [FUSE support for AppImages](https://docs.appimage.org/user-guide/troubleshooting/fuse.html). A Secret Service-compatible desktop keyring lets RunnerDeck remember your GitHub session.
+
+## Set up a runner
+
+1. **Connect GitHub.** On first launch, select **Copy code**, then **Open GitHub**. Enter the code in your browser and authorize RunnerDeck. If you skipped sign-in, open **Settings → Connect GitHub**.
+2. **Choose a repository.** Select **New runner**, search for a repository you administer and keep the suggested name or enter your own. Start with **How many** set to **1**.
+3. **Add a label.** For the example below, type `runnerdeck-demo` and select **Add**. GitHub supplies `self-hosted`, the operating system and the CPU architecture automatically. Only add labels for capabilities the machine actually has.
+4. **Choose when it starts.** Select **Manually** for a first test. **Automatically** starts the runner after setup and again at login on macOS and Linux, or at system startup on Windows.
+5. Select **Register runner**. Keep RunnerDeck open while it downloads and verifies the runner package. For a manual runner, select **Start** once setup finishes. **Waiting for jobs** means it’s ready.
+
+![New runner form showing a repository, numbered name, runner count, labels requested by workflows and startup options](docs/images/setup.png)
+
+RunnerDeck requests GitHub’s `repo` OAuth scope for public and private repositories. The session is stored in macOS Keychain, Windows Credential Manager or the Linux keyring. If storage is unavailable, you’ll need to sign in again after quitting.
+
+## Run a test job
+
+In the trusted repository you selected, save this as `.github/workflows/runnerdeck-demo.yml` on the default branch. The custom label directs the job to a self-hosted runner that has both labels.
+
+```yaml
+name: RunnerDeck demo
+on: workflow_dispatch
+permissions: {}
+jobs:
+  hello:
+    runs-on: [self-hosted, runnerdeck-demo]
+    steps:
+      - name: Identify the runner
+        run: echo "Hello from ${{ runner.name }} on ${{ runner.os }}"
+```
+
+On GitHub, open **Actions → RunnerDeck demo → Run workflow**. Select the default branch and run it. Open your runner in RunnerDeck and check **Job** or **History**. The **Identify the runner** step should print your runner’s name and operating system.
+
+![RunnerDeck following a build with completed steps and live output from the unit tests](docs/images/runner.png)
+
+## Manage runners
+
+| To… | In RunnerDeck |
 | --- | --- |
-| `feat` | Minor |
-| `fix`, `perf`, `revert` | Patch |
-| `docs`, `test`, `ci`, `style`, `refactor`, `chore`, `build` | None |
-| Any type with `!` or a `BREAKING CHANGE:` footer | Major |
+| Find a waiting job | Open **Queue** to see which runners match, which are stopped and what labels are missing. GitHub decides which eligible runner receives the job. |
+| Inspect a build | Select a runner. **Job** shows steps, **History** lists its last 100 jobs and **Runner output** shows local runner logs. **Open in GitHub** opens the job online. |
+| Compare workflows | Select a repository name in the sidebar to see local job counts, typical wait times, failures and which runners match each workflow. |
+| Run more jobs at once | Select **Duplicate** to reuse a runner’s settings, or set **How many** to create up to 10 runners. Each has its own workspace and shares the computer’s resources. |
+| Pause work | Wait for the current job to finish, then select **Stop**. Closing RunnerDeck or signing out can leave runners running. Changing startup mode can interrupt a job. |
+| Remove a runner | Select **Remove** and type its name to confirm. This unregisters the runner and deletes its local installation, history and job workspace. Back up anything you need first. |
+| Update the app | Open **Settings → Update and restart** when an update is available. Stable releases are the default. Update checks work without signing in. |
 
-Use `docs:` and `test:` for documentation and tests alone. Use `chore:` for routine dependency updates and `build:` for tooling. If a dependency update fixes a vulnerability in the app or a packaging change fixes installation, use `fix:`. Reserve `revert:` for undoing a shipped change.
+Runner folders live under `~/runners/owner/repo/runner-name` on macOS and Linux, or `%USERPROFILE%\runners\owner\repo\runner-name` on Windows. RunnerDeck can discover existing standard runners in this layout when their registered repository and name match. Stop externally launched foreground runners before adopting them.
 
-When a release PR is ready, review its changelog and version changes, then squash merge it to create a stable draft. All four builds must finish before the workflow publishes the installers, update signatures and checksums. If a job fails, rerun the failed jobs in the same run. For a development build, run **Release RunnerDeck** on `main` with the prerelease option selected.
+## Troubleshooting
 
-**Settings** checks for updates when you open it. Click **Update and restart** to install one. RunnerDeck downloads the matching macOS app, Windows NSIS installer, Linux AppImage or Debian package, verifies its signature and version, installs it and restarts. The OS may ask for administrator approval. Production is the default. Enable **Developer releases** to include prereleases. Older builds need one manual upgrade to get the updater. Releases without a matching signed package offer a manual download.
+- **Repository missing?** Check that you signed in to the right GitHub account, have admin access and can use the OAuth app in that organization.
+- **Job stuck in the queue?** Check the runner is online and has every label in `runs-on`. A job targeting `ubuntu-latest` uses a GitHub-hosted machine. Use the [test job](#run-a-test-job) to check your local setup. Dynamic labels and runner groups may only be known when GitHub schedules a job.
+- **Works manually but fails as a service?** Check the service account’s file access and executable search path. On Linux, check that systemd user services are available. On Windows, changing service mode re-registers the runner.
+- **Missing output?** Local step logs can arrive in batches. Check **Runner output** for listener errors and **Open in GitHub** for the complete job log.
 
-The release workflow signs the final packages with the GitHub Actions secret `RUNNERDECK_UPDATE_KEY` and uploads a matching `.sig` file for each. The public key is pinned in `src-tauri/tauri.conf.json`. Keep the private key backed up outside the repository. Changing the key requires a transition release signed with the previous key. These update signatures are separate from OS signing. macOS packages are ad-hoc signed and not notarized, and Windows installers lack Authenticode signatures.
-
-## Development verification
-
-```sh
-npm run build
-cargo test --locked --manifest-path src-tauri/Cargo.toml
-```
-
-Run the opt-in real runner lifecycle test against an administrator-accessible test repository after signing in with RunnerDeck. On Windows, run the test elevated for service checks. The test creates a uniquely named temporary runner, tests foreground and service operation, and removes the runner afterward.
-
-```sh
-RUNNERDECK_TEST_REPO=owner/repo cargo test --manifest-path src-tauri/Cargo.toml live_runner_lifecycle -- --ignored --nocapture
-```
+[Build and contribute](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/DomHough/RunnerDeck/issues)
