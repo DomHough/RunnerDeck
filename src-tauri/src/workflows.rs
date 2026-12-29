@@ -1,6 +1,5 @@
 //! Which runner labels a repository's workflows ask for in `runs-on`.
 use super::{err, github, repo_parts, Result};
-use reqwest::Method;
 use serde::Serialize;
 use serde_yaml_ng::Value;
 
@@ -20,13 +19,10 @@ pub struct Requirement {
 
 pub fn requirements(repo: &str) -> Result<Vec<Requirement>> {
     repo_parts(repo)?;
-    let listing = match github::api(
-        Method::GET,
-        &format!("repos/{repo}/contents/.github/workflows"),
-    ) {
+    let listing = match github::get(&format!("repos/{repo}/contents/.github/workflows")) {
         Ok(listing) => listing,
-        Err(error) if error.starts_with("GitHub API (404") => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+        Err(error) if error.status == Some(404) => return Ok(Vec::new()),
+        Err(error) => return Err(err(error)),
     };
     let files: Vec<(String, String)> = listing
         .as_array()

@@ -112,7 +112,7 @@ export type RunnerState = "idle" | "working" | "stopped" | "unregistered";
 export const message = (error: unknown) =>
   typeof error === "string"
     ? error
-    : error instanceof Error
+    : typeof error==="object" && error!==null && "message" in error && typeof error.message==="string"
       ? error.message
       : String(error);
 

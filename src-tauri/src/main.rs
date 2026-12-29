@@ -337,10 +337,13 @@ async fn logs(id: String, offsets: BTreeMap<String, u64>) -> Result<Vec<LogChunk
     background(move || with_runner(&id, || read_logs(&id, offsets))).await
 }
 #[tauri::command]
-async fn auth_status() -> Result<String> {
+async fn auth_status() -> std::result::Result<String, github::LoginError> {
     tauri::async_runtime::spawn_blocking(github::login)
         .await
-        .map_err(err)?
+        .map_err(|e| github::LoginError {
+            offline: true,
+            message: err(e),
+        })?
 }
 #[tauri::command]
 async fn get_settings() -> Result<Settings> {

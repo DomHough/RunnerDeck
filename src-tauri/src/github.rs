@@ -84,11 +84,16 @@ fn http_error(error: reqwest::Error) -> String {
     message
 }
 pub fn client() -> Result<Client> {
-    Client::builder()
-        .user_agent("RunnerDeck")
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(err)
+    static CLIENT: std::sync::OnceLock<Result<Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .user_agent("RunnerDeck")
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(err)
+        })
+        .clone()
 }
 fn credential() -> Result<keyring::Entry> {
     keyring::Entry::new(KEYCHAIN, "github-oauth").map_err(err)
@@ -138,12 +143,44 @@ fn access_token() -> Result<String> {
     }
     Ok(current.access_token.clone())
 }
+#[derive(Debug, Serialize)]
+pub struct ApiError {
+    pub status: Option<u16>,
+    retry_after: Option<u64>,
+    message: String,
+}
+impl From<String> for ApiError {
+    fn from(message: String) -> Self {
+        Self {
+            status: None,
+            retry_after: None,
+            message,
+        }
+    }
+}
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(status) = self.status {
+            write!(f, "GitHub API ({status}): ")?;
+        }
+        write!(f, "{}", self.message)?;
+        if let Some(seconds) = self.retry_after {
+            write!(f, " Try again in {seconds}s.")?;
+        }
+        Ok(())
+    }
+}
+
+pub fn get(endpoint: &str) -> std::result::Result<Value, ApiError> {
+    request_with_body(Method::GET, endpoint, &access_token()?, None)
+}
+
 fn request_with_body(
     method: Method,
     endpoint: &str,
     token: &str,
     body: Option<&Value>,
-) -> Result<Value> {
+) -> std::result::Result<Value, ApiError> {
     let request = client()?
         .request(method, format!("https://api.github.com/{endpoint}"))
         .header("Accept", "application/vnd.github+json")
@@ -155,17 +192,22 @@ fn request_with_body(
     };
     let response = request.send().map_err(http_error)?;
     let status = response.status();
-    let data: Value = response.json().map_err(err)?;
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|header| header.to_str().ok()?.parse().ok());
     if !status.is_success() {
-        return Err(format!(
-            "GitHub API ({status}): {}",
-            data["message"].as_str().unwrap_or("Request failed")
-        ));
+        let data = response.json::<Value>().unwrap_or_default();
+        return Err(ApiError {
+            status: Some(status.as_u16()),
+            retry_after,
+            message: data["message"].as_str().unwrap_or("Request failed").into(),
+        });
     }
-    Ok(data)
+    response.json().map_err(|e| err(e).into())
 }
 fn request(method: Method, endpoint: &str, token: &str) -> Result<Value> {
-    request_with_body(method, endpoint, token, None)
+    request_with_body(method, endpoint, token, None).map_err(err)
 }
 pub fn api(method: Method, endpoint: &str) -> Result<Value> {
     request(method, endpoint, &access_token()?)
@@ -177,6 +219,7 @@ pub fn add_labels(repo: &str, runner_id: u64, labels: &[&str]) -> Result<Value> 
         &access_token()?,
         Some(&serde_json::json!({ "labels": labels })),
     )
+    .map_err(err)
 }
 /// The label becomes one escaped path segment. An empty or dot segment would address
 /// the whole label list instead, which GitHub answers by removing every custom label.
@@ -255,11 +298,27 @@ pub fn repositories() -> Result<Vec<String>> {
     repositories.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     Ok(repositories)
 }
-pub fn login() -> Result<String> {
-    api(Method::GET, "user")?["login"]
+#[derive(Serialize)]
+pub struct LoginError {
+    pub offline: bool,
+    pub message: String,
+}
+pub fn login() -> std::result::Result<String, LoginError> {
+    let token = access_token().map_err(|message| LoginError {
+        offline: false,
+        message,
+    })?;
+    let user = request_with_body(Method::GET, "user", &token, None).map_err(|e| LoginError {
+        offline: e.status != Some(401),
+        message: e.to_string(),
+    })?;
+    user["login"]
         .as_str()
         .map(str::to_owned)
-        .ok_or("GitHub account response is invalid".into())
+        .ok_or_else(|| LoginError {
+            offline: true,
+            message: "GitHub account response is invalid".into(),
+        })
 }
 pub fn configured_client_id() -> String {
     fs::read_to_string(

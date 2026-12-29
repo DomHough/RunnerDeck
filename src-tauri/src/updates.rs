@@ -131,8 +131,7 @@ pub async fn install_update(
         let _ = progress.send("Downloading…".into());
         let signature = String::from_utf8(github::release_asset(sig, 16384)?).map_err(err)?;
         let url = format!("https://api.github.com/repos/{RELEASE_REPO}/releases/assets/{id}");
-        // The private release API needs authenticated requests. Rebuild the manifest
-        // locally so neither URLs nor credentials come from the webview.
+        // Resolve assets from the public release in Rust. The webview only supplies a version.
         let current = Version::parse(&app_version()).map_err(err)?;
         let update = app
             .updater_builder()

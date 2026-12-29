@@ -48,9 +48,6 @@ type Ask =
   | { kind: "stop"; identity:string; id: string; action: RunnerAction; warning:Interruption }
   | { kind: "remove"; identity:string; id: string };
 const SKIPPED = "skipped-sign-in";
-const unreachable = (error: string) =>
-  /^GitHub API \((?!401)|sending request|timed out/.test(error);
-
 function useUpdates() {
   const [release, setRelease] = useState<Release | null>();
   const [checking, setChecking] = useState(false);
@@ -158,7 +155,7 @@ export function App() {
     } catch (e) {
       const text = message(e);
       setAuth(
-        unreachable(text)
+        typeof e==="object" && e!==null && "offline" in e && e.offline
           ? { state: "offline", error: text }
           : {
               state: "out",
