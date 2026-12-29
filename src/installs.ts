@@ -3,6 +3,7 @@ import {
   invoke,
   message,
   sameLabel,
+  runAction,
   type Batch,
   type Registration,
   type Snapshot,
@@ -17,10 +18,8 @@ async function setUp(input: Registration, more: boolean, again: boolean) {
       (r) => r.registered && sameLabel(r.id, `${repo}/${name}`),
     );
     if (found) {
-      const act = (action: string) =>
-        invoke("runner_action", { id: found.id, action });
-      if (service && !found.service) await act("service");
-      if (service && !found.running) await act("start");
+      if (service && !found.service) await runAction(found, "service");
+      if (service && !found.running) await runAction(found, "start");
       return;
     }
   }

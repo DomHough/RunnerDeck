@@ -36,6 +36,7 @@ export type Job = {
   steps: Step[];
 };
 export type Runner = {
+  identity: string;
   id: string;
   repo: string;
   name: string;
@@ -177,3 +178,9 @@ export async function copyText(text: string) {
 }
 
 export { invoke };
+
+
+export type RunnerAction = "start" | "stop" | "service" | "foreground" | "destroy";
+export function runAction({id,identity}:Runner, action:RunnerAction) {
+  return invoke<void>("runner_action", { id, identity, action });
+}

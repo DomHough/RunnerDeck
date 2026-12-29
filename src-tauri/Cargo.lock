@@ -3086,6 +3086,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-updater",
+ "uuid",
  "zip 4.6.1",
 ]
 

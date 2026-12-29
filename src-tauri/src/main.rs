@@ -2,7 +2,9 @@
 
 mod activity;
 mod github;
+mod identity;
 mod jobs;
+use identity::{generation, identity, verify};
 mod platform;
 mod updates;
 mod workflows;
@@ -38,8 +40,10 @@ struct LogCount {
     pending: String,
     jobs: u64,
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct Runner {
+    #[serde(default)]
+    generation: String,
     repo: String,
     name: String,
     #[serde(default)]
@@ -53,6 +57,7 @@ struct Runner {
 }
 #[derive(Serialize)]
 struct RunnerView {
+    identity: String,
     id: String,
     repo: String,
     name: String,
@@ -397,6 +402,10 @@ fn load(dir: &Path) -> Result<Runner> {
     read_json(&dir.join(META))
 }
 fn view(dir: &Path, mut runner: Runner) -> Result<RunnerView> {
+    if runner.generation.is_empty() {
+        runner.generation = generation();
+    }
+    let identity = identity(dir, &runner)?;
     count_jobs(dir, &mut runner)?;
     save(dir, &runner)?;
     let service = dir.join(".service").is_file();
@@ -408,6 +417,7 @@ fn view(dir: &Path, mut runner: Runner) -> Result<RunnerView> {
     let jobs = runner.counts.values().map(|c| c.jobs).sum();
     let history = runner.history.unwrap_or_default();
     Ok(RunnerView {
+        identity,
         id: format!("{}/{}", runner.repo, runner.name),
         repo: runner.repo.clone(),
         name: runner.name.clone(),
@@ -463,6 +473,7 @@ fn discover() -> Result<Snapshot> {
                             save(
                                 &dir,
                                 &Runner {
+                                    generation: generation(),
                                     repo: repository,
                                     name,
                                     labels: String::new(),
@@ -731,7 +742,7 @@ impl Drop for SettingUp {
         }
     }
 }
-fn register(input: Registration) -> Result<RunnerView> {
+fn register(input: Registration, owner: String) -> Result<RunnerView> {
     let _one_at_a_time = SETUP.lock().map_err(err)?;
     let repo = input.repo.trim().to_owned();
     let name = input.name.trim().to_owned();
@@ -813,6 +824,7 @@ fn register(input: Registration) -> Result<RunnerView> {
     fs::create_dir(&dir).map_err(err)?;
     platform::restrict(&dir, 0o700)?;
     let mut runner = Runner {
+        generation: owner,
         repo,
         name,
         labels: input.labels.trim().to_owned(),
@@ -1008,18 +1020,28 @@ fn default_labels() -> [&'static str; 3] {
         },
     ]
 }
-fn change(id: &str, action: &str) -> Result<()> {
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Start,
+    Stop,
+    Service,
+    Foreground,
+    Destroy,
+}
+
+fn change(id: &str, action: Action, expected: &str) -> Result<()> {
     let dir = parse_id(id)?;
     if is_setting_up(&dir) {
         return Err("This runner is still being set up".into());
     }
-    let mut runner = load(&dir)?;
+    let mut runner = verify(&dir, expected)?;
     match action {
-        "start" => start(&dir, &mut runner),
-        "stop" => stop(&dir, &mut runner),
-        "service" => set_service(&dir, &mut runner, true),
-        "foreground" => set_service(&dir, &mut runner, false),
-        "destroy" => {
+        Action::Start => start(&dir, &mut runner),
+        Action::Stop => stop(&dir, &mut runner),
+        Action::Service => set_service(&dir, &mut runner, true),
+        Action::Foreground => set_service(&dir, &mut runner, false),
+        Action::Destroy => {
             #[cfg(windows)]
             if dir.join(".service").is_file() {
                 platform::require_admin()?;
@@ -1029,12 +1051,13 @@ fn change(id: &str, action: &str) -> Result<()> {
             if dir.join(".service").is_file() {
                 set_service(&dir, &mut runner, false)?;
             }
+            verify(&dir, expected)?;
             if dir.join(".runner").is_file() {
                 unregister_runner(&dir, &runner)?;
             }
+            verify(&dir, &format!("{}:partial", runner.generation))?;
             fs::remove_dir_all(&dir).map_err(err)
         }
-        _ => Err("Unknown runner operation".into()),
     }
 }
 fn read_logs(id: &str, offsets: BTreeMap<String, u64>) -> Result<Vec<LogChunk>> {
@@ -1092,7 +1115,7 @@ async fn snapshot() -> Result<Snapshot> {
 }
 #[tauri::command]
 async fn register_runner(input: Registration) -> Result<RunnerView> {
-    tauri::async_runtime::spawn_blocking(move || register(input))
+    tauri::async_runtime::spawn_blocking(move || register(input, generation()))
         .await
         .map_err(err)?
 }
@@ -1175,8 +1198,8 @@ fn machine_labels() -> [&'static str; 3] {
     default_labels()
 }
 #[tauri::command]
-async fn runner_action(id: String, action: String) -> Result<()> {
-    background(move || change(&id, &action)).await
+async fn runner_action(id: String, action: Action, identity: String) -> Result<()> {
+    background(move || change(&id, action, &identity)).await
 }
 #[tauri::command]
 async fn logs(id: String, offsets: BTreeMap<String, u64>) -> Result<Vec<LogChunk>> {
@@ -1315,6 +1338,7 @@ mod tests {
         };
         fs::write(&file, first).unwrap();
         let mut runner = Runner {
+            generation: generation(),
             repo: "owner/repo".into(),
             name: "test".into(),
             labels: String::new(),
@@ -1401,19 +1425,30 @@ mod tests {
     fn live_runner_lifecycle() {
         github::set_test_token();
         let repo = env::var("RUNNERDECK_TEST_REPO").expect("set RUNNERDECK_TEST_REPO");
-        let name = format!("runnerdeck-smoke-{}", std::process::id());
+        let owner = generation();
+        let name = format!("runnerdeck-smoke-{owner}");
         let dir = location(&repo, &name).unwrap();
         let id = format!("{repo}/{name}");
+        let act = |action| {
+            change(
+                &id,
+                action,
+                &identity::owned(&dir, &owner).ok_or("Test installation changed")?,
+            )
+        };
         let result = (|| -> Result<()> {
-            register(Registration {
-                repo,
-                name,
-                labels: "runnerdeck-smoke".into(),
-                service: false,
-                more_copies: false,
-            })?;
+            register(
+                Registration {
+                    repo,
+                    name,
+                    labels: "runnerdeck-smoke".into(),
+                    service: false,
+                    more_copies: false,
+                },
+                owner.clone(),
+            )?;
             eprintln!("Runner registered");
-            change(&id, "start")?;
+            act(Action::Start)?;
             thread::sleep(Duration::from_secs(5));
             let runner = load(&dir)?;
             if !foreground_running(&dir, &runner) {
@@ -1433,13 +1468,13 @@ mod tests {
             if load(&dir)?.labels != "runnerdeck-smoke" {
                 return Err("Removing a label did not keep the others".into());
             }
-            change(&id, "service")?;
+            act(Action::Service)?;
             thread::sleep(Duration::from_secs(3));
             if !service_running(&dir) {
-                return Err("LaunchAgent not running".into());
+                return Err("Service not running".into());
             }
-            eprintln!("Converted to running macOS service");
-            change(&id, "foreground")?;
+            eprintln!("Converted to running service");
+            act(Action::Foreground)?;
             thread::sleep(Duration::from_secs(3));
             if !foreground_running(&dir, &load(&dir)?) {
                 return Err("Foreground runner not restarted".into());
@@ -1452,11 +1487,11 @@ mod tests {
                 return Err("Runner listener output is missing".into());
             }
             eprintln!("Converted back to foreground; listener output captured");
-            change(&id, "stop")?;
+            act(Action::Stop)?;
             Ok(())
         })();
-        if dir.join(META).is_file() {
-            change(&id, "destroy").expect("clean up temporary registered runner");
+        if let Some(expected) = identity::owned(&dir, &owner) {
+            change(&id, Action::Destroy, &expected).expect("clean up temporary registered runner");
         }
         result.unwrap();
     }

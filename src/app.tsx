@@ -3,6 +3,8 @@ import { Channel } from "@tauri-apps/api/core";
 import icon from "../src-tauri/icons/128x128@2x.png";
 import {
   invoke,
+  runAction,
+  type RunnerAction,
   labelsOf,
   message,
   sameLabel,
@@ -42,8 +44,8 @@ type Auth =
   | { state: "out"; error?: string }
   | { state: "offline"; error: string };
 type Ask =
-  | { kind: "stop"; id: string; action: "stop" | "service" | "foreground" }
-  | { kind: "remove"; id: string };
+  | { kind: "stop"; identity:string; id: string; action: "stop" | "service" | "foreground" }
+  | { kind: "remove"; identity:string; id: string };
 const SKIPPED = "skipped-sign-in";
 const unreachable = (error: string) =>
   /^GitHub API \((?!401)|sending request|timed out/.test(error);
@@ -266,8 +268,8 @@ export function App() {
       setBusy(undefined);
     }
   };
-  const act = async (id: string, action: string) => {
-    await change(id, action, () => invoke("runner_action", { id, action }));
+  const act = async (r: Runner, action: RunnerAction) => {
+    await change(r.id, action, () => runAction(r,action));
     setAsk(undefined);
   };
   const open = (id: string) => {
@@ -278,20 +280,20 @@ export function App() {
     const state = stateOf(r);
     if (state === "working") {
       open(r.id);
-      setAsk({ kind: "stop", id: r.id, action: "stop" });
-    } else void act(r.id, state === "idle" ? "stop" : "start");
+      setAsk({ identity:r.identity,kind: "stop", id: r.id, action: "stop" });
+    } else void act(r, state === "idle" ? "stop" : "start");
   };
   const setMode = (r: Runner, service: boolean) => {
     const action = service ? "service" : "foreground";
     // Windows registers the runner again to change this, which needs GitHub.
     if (platform === "windows" && auth.state === "out") return signIn();
-    if (stateOf(r) === "working") setAsk({ kind: "stop", id: r.id, action });
-    else void act(r.id, action);
+    if (stateOf(r) === "working") setAsk({ identity:r.identity,kind: "stop", id: r.id, action });
+    else void act(r, action);
   };
   const askRemove = (r: Runner) => {
     if (r.registered && auth.state === "out") return signIn();
     setTyped("");
-    setAsk({ kind: "remove", id: r.id });
+    setAsk({ identity:r.identity,kind: "remove", id: r.id });
   };
   const openForm = (prefill?: Prefill) => {
     setError("");
@@ -346,7 +348,7 @@ export function App() {
     pending,
     machine,
     busy: !!busy,
-    onStart: (r) => void act(r.id, "start").then(queue.refresh),
+    onStart: (r) => void act(r, "start").then(queue.refresh),
     onAddLabels: (r, labels) =>
       void change(r.id, "labels", () =>
         invoke("add_runner_labels", { id: r.id, labels: labels.join(",") }),
@@ -378,6 +380,14 @@ export function App() {
       setError(message(e));
     }
   };
+
+  const asked = ask && runners.find((r) => r.id === ask.id && r.identity === ask.identity);
+  useEffect(() => {
+    if (ask && !asked) {
+      setAsk(undefined);
+      setTyped("");
+    }
+  }, [ask, asked]);
 
   if (screen === "sign-in")
     return (
@@ -424,7 +434,6 @@ export function App() {
         .map((label) => [label.toLowerCase(), label]),
     ).values(),
   ];
-  const asked = ask && runners.find((r) => r.id === ask.id);
   const failure = error && (
     <Banner tone="fail" title={error} onDismiss={() => setError("")} />
   );
@@ -642,7 +651,7 @@ export function App() {
         (screen === "repo" && !showRepo)) &&
         (runner ? (
           <RunnerPage
-            key={runner.id}
+            key={runner.identity}
             runner={runner}
             platform={platform}
             machine={machine}
@@ -701,7 +710,7 @@ export function App() {
           }
           busy={!!busy}
           onCancel={() => setAsk(undefined)}
-          onConfirm={() => void act(asked.id, ask.action)}
+          onConfirm={() => void act(asked, ask.action)}
         >
           {asked.current_job ? (
             <>
@@ -718,12 +727,12 @@ export function App() {
       )}
       {ask?.kind === "remove" && asked && (
         <Dialog
-          title={`Remove ${asked.name}?`}
+          title={`Remove ${asked.id}?`}
           confirm="Remove runner"
           busy={!!busy}
           disabled={typed !== asked.name}
           onCancel={() => setAsk(undefined)}
-          onConfirm={() => void act(asked.id, "destroy")}
+          onConfirm={() => void act(asked, "destroy")}
         >
           <div className="stack gap-5">
             <span>
