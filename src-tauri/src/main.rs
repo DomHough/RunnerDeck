@@ -66,6 +66,9 @@ struct Registration {
     name: String,
     labels: String,
     service: bool,
+    /// Another copy follows, so the downloaded package is worth keeping.
+    #[serde(default)]
+    more_copies: bool,
 }
 #[derive(Serialize)]
 struct LogChunk {
@@ -617,12 +620,40 @@ fn set_service(dir: &Path, runner: &mut Runner, enable: bool) -> Result<()> {
     count_jobs(dir, runner)?;
     save(dir, runner)
 }
-fn download_archive(url: &str, checksum: &str, dir: &Path) -> Result<()> {
-    let archive = dir.join(if cfg!(windows) {
-        "runner.zip"
-    } else {
-        "runner.tar.gz"
-    });
+fn downloads_dir() -> Result<PathBuf> {
+    Ok(state_dir()?.join("downloads"))
+}
+fn forget_downloads() {
+    if let Ok(dir) = downloads_dir() {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+fn has_checksum(path: &Path, checksum: &str) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(size) => hash.update(&buffer[..size]),
+            Err(_) => return false,
+        }
+    }
+    format!("{:x}", hash.finalize()).eq_ignore_ascii_case(checksum)
+}
+/// GitHub's runner package, reusing the one kept for the previous copy when it is still intact.
+fn fetch_archive(url: &str, checksum: &str, folder: &Path) -> Result<PathBuf> {
+    let archive = folder.join(checksum.to_ascii_lowercase());
+    if has_checksum(&archive, checksum) {
+        return Ok(archive);
+    }
+    if folder.exists() {
+        fs::remove_dir_all(folder).map_err(err)?;
+    }
+    fs::create_dir_all(folder).map_err(err)?;
+    platform::restrict(folder, 0o700)?;
     let mut response = reqwest::blocking::Client::builder()
         .user_agent("RunnerDeck")
         .timeout(Duration::from_secs(600))
@@ -634,32 +665,25 @@ fn download_archive(url: &str, checksum: &str, dir: &Path) -> Result<()> {
         .error_for_status()
         .map_err(err)?;
     let mut file = fs::File::create(&archive).map_err(err)?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 65536];
-    loop {
-        let size = response.read(&mut buffer).map_err(err)?;
-        if size == 0 {
-            break;
-        }
-        file.write_all(&buffer[..size]).map_err(err)?;
-        hash.update(&buffer[..size]);
-    }
+    std::io::copy(&mut response, &mut file).map_err(err)?;
     drop(file);
-    if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(checksum) {
+    if !has_checksum(&archive, checksum) {
         return Err("Runner archive checksum mismatch".into());
     }
-    let file = fs::File::open(&archive).map_err(err)?;
+    Ok(archive)
+}
+fn extract_archive(archive: &Path, dir: &Path) -> Result<()> {
+    let file = fs::File::open(archive).map_err(err)?;
     if cfg!(windows) {
         zip::ZipArchive::new(file)
             .map_err(err)?
             .extract(dir)
-            .map_err(err)?;
+            .map_err(err)
     } else {
         tar::Archive::new(flate2::read::GzDecoder::new(file))
             .unpack(dir)
-            .map_err(err)?;
+            .map_err(err)
     }
-    fs::remove_file(archive).map_err(err)
 }
 fn validate_labels(labels: &str) -> Result<()> {
     if !labels
@@ -761,16 +785,23 @@ fn register(input: Registration) -> Result<RunnerView> {
         history: None,
     };
     let result = (|| {
-        download_archive(&url, &checksum, &dir)?;
+        let archive = fetch_archive(&url, &checksum, &downloads_dir()?)?;
+        extract_archive(&archive, &dir)?;
         save(&dir, &runner)?;
         configure_runner(&dir, &runner, input.service)?;
-        if input.service && !cfg!(windows) {
-            set_service(&dir, &mut runner, true)?;
+        if input.service {
+            if !cfg!(windows) {
+                set_service(&dir, &mut runner, true)?;
+            }
+            start(&dir, &mut runner)?;
         }
         view(&dir, runner.clone())
     })();
     if result.is_err() && !dir.join(".runner").exists() {
         let _ = fs::remove_dir_all(&dir);
+    }
+    if !input.more_copies {
+        forget_downloads();
     }
     result
 }
@@ -1063,6 +1094,7 @@ fn platform_name() -> String {
     env::consts::OS.into()
 }
 fn main() {
+    forget_downloads();
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
@@ -1154,6 +1186,22 @@ mod tests {
     }
 
     #[test]
+    fn copies_reuse_an_intact_download() {
+        let folder = env::temp_dir().join(format!("runnerdeck-download-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let checksum = "2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824";
+        let kept = folder.join(checksum.to_ascii_lowercase());
+        fs::write(&kept, "hello").unwrap();
+        // The address is not reachable, so only the kept file can answer.
+        let nowhere = "http://127.0.0.1:9/";
+        assert_eq!(fetch_archive(nowhere, checksum, &folder).unwrap(), kept);
+        fs::write(&kept, "damaged").unwrap();
+        assert!(fetch_archive(nowhere, checksum, &folder).is_err());
+        assert!(!kept.exists());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn reads_the_runners_own_configuration() {
         let path = env::temp_dir().join(format!("runnerdeck-config-{}", std::process::id()));
         fs::write(&path, b"\xef\xbb\xbf{\"agentId\": 7}").unwrap();
@@ -1185,6 +1233,7 @@ mod tests {
                 name,
                 labels: "runnerdeck-smoke".into(),
                 service: false,
+                more_copies: false,
             })?;
             eprintln!("Runner registered");
             change(&id, "start")?;
