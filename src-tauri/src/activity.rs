@@ -2,6 +2,7 @@
 use super::{err, github, repo_parts, workflows, Result};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     cmp::Reverse,
     fs,
@@ -86,29 +87,46 @@ fn runs(repo: &str, query: &str) -> Result<Vec<u64>> {
         .filter_map(|run| run["id"].as_u64())
         .collect())
 }
-fn jobs_of(repo: &str, run: u64) -> Result<Vec<Job>> {
-    let mut jobs = Vec::new();
-    for page in 1..=5 {
-        let list = github::api(
+fn jobs_of(repo: &str, run: u64, requests: &AtomicUsize) -> Result<Vec<Job>> {
+    job_pages(requests, |page| {
+        github::api(
             Method::GET,
             &format!("repos/{repo}/actions/runs/{run}/jobs?per_page=100&page={page}"),
-        )?;
+        )
+    })
+}
+fn job_pages(
+    requests: &AtomicUsize,
+    mut get: impl FnMut(usize) -> Result<serde_json::Value>,
+) -> Result<Vec<Job>> {
+    let mut jobs = Vec::new();
+    for page in 1..=5 {
+        requests.fetch_add(1, Ordering::Relaxed);
+        let list = get(page)?;
         let found: Vec<Job> = serde_json::from_value(list["jobs"].clone()).map_err(err)?;
-        let last = found.len() < 100;
+        let last = found.len() < 100
+            || list["total_count"]
+                .as_u64()
+                .is_some_and(|n| n <= (page * 100) as u64);
         jobs.extend(found);
         if last {
-            break;
+            return Ok(jobs);
         }
     }
-    Ok(jobs)
+    Err("Run exceeds the 500-job scan limit. Open it on GitHub.".into())
 }
 /// Looks through runs a few at a time, newest first, until `found` has what it needs.
-fn search(repo: &str, runs: &[u64], mut found: impl FnMut(Vec<Job>) -> bool) -> Result<()> {
+fn search(
+    repo: &str,
+    runs: &[u64],
+    requests: &AtomicUsize,
+    mut found: impl FnMut(Vec<Job>) -> bool,
+) -> Result<()> {
     for batch in runs.chunks(6) {
         let results: Vec<Result<Vec<Job>>> = std::thread::scope(|scope| {
             let reads: Vec<_> = batch
                 .iter()
-                .map(|run| scope.spawn(move || jobs_of(repo, *run)))
+                .map(|run| scope.spawn(move || jobs_of(repo, *run, requests)))
                 .collect();
             reads
                 .into_iter()
@@ -127,7 +145,7 @@ fn search(repo: &str, runs: &[u64], mut found: impl FnMut(Vec<Job>) -> bool) -> 
 pub fn find_running(repo: &str, runner: &str, known: &[&Link]) -> Result<Option<Job>> {
     let mut running = None;
     let runs = runs(repo, "status=in_progress&per_page=30")?;
-    search(repo, &runs, |jobs| {
+    search(repo, &runs, &AtomicUsize::new(0), |jobs| {
         running = jobs.into_iter().find(|job| {
             job.status == "in_progress"
                 && job.ran_on(runner)
@@ -158,11 +176,7 @@ pub struct Queue {
 fn waiting_in(repo: &str, jobs: Vec<Job>) -> Vec<Waiting> {
     jobs.into_iter()
         .filter(|job| job.status == "queued" && !job.labels.is_empty())
-        .filter(|job| {
-            !job.labels
-                .iter()
-                .any(|label| workflows::github_hosted(label))
-        })
+        .filter(|job| !workflows::hosted_only(&job.labels))
         .map(|job| Waiting {
             repo: repo.to_owned(),
             name: job.name.clone(),
@@ -172,26 +186,46 @@ fn waiting_in(repo: &str, jobs: Vec<Job>) -> Vec<Waiting> {
         })
         .collect()
 }
-fn repo_queue(repo: &str) -> Result<(Vec<Waiting>, usize)> {
+fn repo_queue(repo: &str, requests: &AtomicUsize) -> Result<Vec<Waiting>> {
     // A run under way can still have jobs that wait.
-    let mut ids = runs(repo, "status=queued&per_page=50")?;
-    ids.extend(runs(repo, "status=in_progress&per_page=50")?);
+    repo_parts(repo)?;
+    let mut ids = Vec::new();
+    for status in ["queued", "in_progress"] {
+        requests.fetch_add(1, Ordering::Relaxed);
+        let response = github::api(
+            Method::GET,
+            &format!("repos/{repo}/actions/runs?status={status}&per_page=100"),
+        )?;
+        let runs = response["workflow_runs"]
+            .as_array()
+            .ok_or("Invalid GitHub workflow runs response")?;
+        if response["total_count"]
+            .as_u64()
+            .is_some_and(|n| n > runs.len() as u64)
+        {
+            return Err(format!(
+                "More than 100 {status} runs. Check the full queue on GitHub."
+            ));
+        }
+        ids.extend(runs.iter().filter_map(|r| r["id"].as_u64()));
+    }
     ids.sort_unstable();
     ids.dedup();
     let mut waiting = Vec::new();
-    search(repo, &ids, |jobs| {
+    search(repo, &ids, requests, |jobs| {
         waiting.extend(waiting_in(repo, jobs));
         false
     })?;
-    Ok((waiting, ids.len() + 2))
+    Ok(waiting)
 }
 pub fn queue(repos: &[String]) -> Queue {
     let mut queue = Queue::default();
+    let requests = &AtomicUsize::new(0);
     for batch in repos.chunks(4) {
         let results: Vec<_> = std::thread::scope(|scope| {
             let reads: Vec<_> = batch
                 .iter()
-                .map(|repo| (repo, scope.spawn(move || repo_queue(repo))))
+                .map(|repo| (repo, scope.spawn(move || repo_queue(repo, requests))))
                 .collect();
             reads
                 .into_iter()
@@ -203,24 +237,23 @@ pub fn queue(repos: &[String]) -> Queue {
         });
         for (repo, result) in results {
             match result {
-                Ok((jobs, requests)) => {
+                Ok(jobs) => {
                     queue.jobs.extend(jobs);
-                    queue.requests += requests;
                 }
                 Err(error) => {
                     queue.failed.push((repo.clone(), error));
-                    queue.requests += 1;
                 }
             }
         }
     }
+    queue.requests = requests.load(Ordering::Relaxed);
     queue
 }
 /// Jobs this runner finished in the repository's latest runs.
 pub fn finished(repo: &str, runner: &str) -> Result<Vec<Job>> {
     let mut all = Vec::new();
     let runs = runs(repo, "per_page=40")?;
-    search(repo, &runs, |jobs| {
+    search(repo, &runs, &AtomicUsize::new(0), |jobs| {
         all.extend(
             jobs.into_iter()
                 .filter(|job| job.completed_at.is_some() && job.ran_on(runner)),
@@ -515,5 +548,22 @@ mod tests {
         ] {
             assert!(!is_job_url(url), "{url}");
         }
+    }
+
+    #[test]
+    fn counts_pages_including_a_failed_request() {
+        let requests = AtomicUsize::new(0);
+        let job = serde_json::json!({"name":"check","html_url":"url","status":"queued","labels":["self-hosted","ubuntu-24-build"],"steps":[]});
+        let result = job_pages(&requests, |page| {
+            if page == 1 {
+                Ok(serde_json::json!({"jobs":vec![job.clone();100]}))
+            } else {
+                Err("offline".into())
+            }
+        });
+        assert_eq!(result.unwrap_err(), "offline");
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        let jobs = job_pages(&requests, |_| Ok(serde_json::json!({"jobs":[job]}))).unwrap();
+        assert_eq!(waiting_in("demo/project", jobs).len(), 1);
     }
 }
