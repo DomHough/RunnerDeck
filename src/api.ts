@@ -75,6 +75,19 @@ export type DevicePoll =
   | { status: "pending"; interval: number }
   | { status: "connected"; login: string; persistent: boolean }
   | { status: "expired" };
+/** A job GitHub is holding until a self-hosted runner takes it. */
+export type Waiting = {
+  repo: string;
+  name: string;
+  link: JobLink;
+  since: string | null;
+  labels: string[];
+};
+export type JobQueue = {
+  jobs: Waiting[];
+  failed: [repo: string, error: string][];
+  requests: number;
+};
 export type LogChunk = { source: string; offset: number; data: string };
 /** One set of labels a workflow file asks for. `known` is false when it is only decided at run time. */
 export type Requirement = {

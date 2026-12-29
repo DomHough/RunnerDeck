@@ -16,14 +16,23 @@ import {
 } from "./api";
 import { useInstalls } from "./installs";
 import { duplicateName, NewRunner, type Prefill } from "./new-runner";
+import { QueuePage, useQueue } from "./queue";
 import { RunnerPage } from "./runner-page";
 import { Settings } from "./settings";
 import { SetupPage } from "./setup-page";
 import { SignIn } from "./sign-in";
 import { useTheme } from "./theme";
-import { Banner, Button, Dialog, PendingRow, RunnerRow, TextField } from "./ui";
+import {
+  Banner,
+  Button,
+  Dialog,
+  Icon,
+  PendingRow,
+  RunnerRow,
+  TextField,
+} from "./ui";
 
-type Screen = "runner" | "new" | "setup" | "settings" | "sign-in";
+type Screen = "runner" | "queue" | "new" | "setup" | "settings" | "sign-in";
 /** `offline` means GitHub couldn't be reached, which says nothing about being signed in. */
 type Auth =
   | { state: "checking" }
@@ -296,6 +305,7 @@ export function App() {
     open(`${repo}/${names[0]}`);
   });
   const { batches } = installs;
+  const queue = useQueue(runners, signedIn, screen === "queue");
   // Runners being set up have a row of their own until they are ready.
   const pending = batches.flatMap((batch) =>
     batch.names.slice(batch.done).map((name, i) => ({
@@ -452,6 +462,21 @@ export function App() {
             onClick={() => setScreen("settings")}
           />
         </header>
+        <div className="rail-nav">
+          <button
+            type="button"
+            className="nav"
+            aria-current={screen === "queue" ? "page" : undefined}
+            onClick={() => setScreen("queue")}
+          >
+            <Icon name="list" />
+            <span>Queue</span>
+            <span className="small soft">
+              {!!queue.queue?.jobs.length &&
+                `${queue.queue.jobs.length} waiting`}
+            </span>
+          </button>
+        </div>
         <div className="rail-find">
           <TextField
             label="Find a runner"
@@ -506,10 +531,34 @@ export function App() {
           </Button>
         </div>
       </aside>
-      {(screen === "new" || (screen === "setup" && setup)) && (
+      {(screen === "new" ||
+        screen === "queue" ||
+        (screen === "setup" && setup)) && (
         <div className="page-slot">
           {failure && <div className="page-notice">{failure}</div>}
-          {screen === "new" ? (
+          {screen === "queue" ? (
+            <QueuePage
+              state={queue}
+              runners={runners}
+              pending={pending}
+              machine={machine}
+              signedIn={signedIn}
+              busy={!!busy}
+              onStart={(r) => void act(r.id, "start").then(queue.refresh)}
+              onAddLabels={(r, labels) =>
+                void change(r.id, "labels", () =>
+                  invoke("add_runner_labels", {
+                    id: r.id,
+                    labels: labels.join(","),
+                  }),
+                ).then(queue.refresh)
+              }
+              onDuplicate={duplicate}
+              onShow={(r) => open(r.id)}
+              onSignIn={() => signIn("queue")}
+              onError={setError}
+            />
+          ) : screen === "new" ? (
             <NewRunner
               key={form.key}
               platform={platform}

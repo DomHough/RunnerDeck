@@ -1,0 +1,411 @@
+import { useEffect, useState } from "react";
+import {
+  invoke,
+  labelsOf,
+  message,
+  sameLabel,
+  splitLabels,
+  type Batch,
+  type JobQueue,
+  type Runner,
+  type Waiting,
+} from "./api";
+import { MarkIcon } from "./activity";
+import { check, has, machineWords } from "./labels";
+import { join, took } from "./time";
+import { Banner, Button, Icon } from "./ui";
+
+export type QueueState = {
+  /** Undefined until GitHub has answered once. */
+  queue?: JobQueue;
+  error: string;
+  refresh: () => void;
+};
+/** Keeps an eye on waiting jobs: closely while the page is open, now and then for the sidebar's count. */
+export function useQueue(
+  runners: Runner[],
+  signedIn: boolean,
+  open: boolean,
+): QueueState {
+  const repos = [
+    ...new Map(
+      runners
+        .filter((r) => r.registered)
+        .map((r) => [r.repo.toLowerCase(), r.repo]),
+    ).values(),
+  ]
+    .sort()
+    .join("\n");
+  const [state, setState] = useState({ repos: "", error: "" } as {
+    repos: string;
+    queue?: JobQueue;
+    error: string;
+  });
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (!signedIn || !repos) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const look = async () => {
+      let requests = 0;
+      try {
+        const queue = await invoke<JobQueue>("job_queue", {
+          repos: repos.split("\n"),
+        });
+        requests = queue.requests;
+        if (live) setState({ repos, queue, error: "" });
+      } catch (e) {
+        if (live) setState((old) => ({ ...old, repos, error: message(e) }));
+      }
+      // GitHub allows 5,000 requests an hour, and following a job needs some of them.
+      const wait = open
+        ? Math.max(15_000, requests * 1500)
+        : Math.max(60_000, requests * 6000);
+      if (live) timer = setTimeout(look, wait);
+    };
+    void look();
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [repos, signedIn, open, attempt]);
+  const current = signedIn && state.repos === repos;
+  return {
+    queue: !repos
+      ? { jobs: [], failed: [], requests: 0 }
+      : current
+        ? state.queue
+        : undefined,
+    error: current ? state.error : "",
+    refresh: () => setAttempt((old) => old + 1),
+  };
+}
+
+type Pending = { name: string; repo: string; batch: Batch };
+type Fix = { label: string; run: () => void };
+type Entry = {
+  job: Waiting;
+  say: string;
+  stuck: boolean;
+  fix?: Fix;
+  /** The one busy runner this waits for, when no other could take it. */
+  only?: Runner;
+};
+const either = (names: string[]) =>
+  names.length > 3
+    ? `one of ${names.length} runners`
+    : names.length > 1
+      ? `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}`
+      : names[0];
+
+/** Works out who can take a job, or what stands in the way. */
+function sort(
+  job: Waiting,
+  runners: Runner[],
+  pending: Pending[],
+  machine: string[],
+  onStart: (runner: Runner) => void,
+  onAddLabels: (runner: Runner, labels: string[]) => void,
+): Entry {
+  const need = (labels: string[]) =>
+    check({ labels: job.labels, known: true }, machine, labels);
+  const here = runners.filter(
+    (r) => r.registered && sameLabel(r.repo, job.repo),
+  );
+  const able = here.filter((r) => need(labelsOf(r)).ok);
+  const up = able.filter((r) => r.running);
+  const soon = pending.filter(
+    (p) =>
+      !p.batch.error &&
+      sameLabel(p.repo, job.repo) &&
+      need(splitLabels(p.batch.labels)).ok,
+  );
+  const free = up.find((r) => !r.current_job);
+  if (free)
+    return {
+      job,
+      stuck: false,
+      say: `${free.name} is free and should take it`,
+    };
+  if (up.length)
+    return {
+      job,
+      stuck: false,
+      say: `Waiting for ${either(up.map((r) => r.name))}`,
+      only: able.length === 1 && !soon.length ? up[0] : undefined,
+    };
+  if (soon.length)
+    return {
+      job,
+      stuck: false,
+      say: `Waiting for ${soon[0].name} to be set up`,
+    };
+  if (able.length)
+    return {
+      job,
+      stuck: true,
+      say:
+        able.length === 1
+          ? `${able[0].name} is stopped`
+          : `${able.length} runners could take it, but they’re stopped`,
+      fix: { label: `Start ${able[0].name}`, run: () => onStart(able[0]) },
+    };
+  // The runner that is closest to having every label, and running if two are as close.
+  const near = here
+    .map((runner) => ({ runner, ...need(labelsOf(runner)) }))
+    .sort(
+      (a, b) =>
+        a.missing.length - b.missing.length ||
+        Number(b.runner.running) - Number(a.runner.running),
+    )[0];
+  if (!near) return { job, stuck: true, say: "No runner here can take it" };
+  if (near.wrong.length)
+    return { job, stuck: true, say: machineWords(near.wrong) };
+  const { missing, runner } = near;
+  const known = missing.some((label) =>
+    here.some((r) => has(labelsOf(r), label)),
+  );
+  const labels = `${missing.length === 1 ? "label" : "labels"} ${missing.join(", ")}`;
+  return {
+    job,
+    stuck: true,
+    say: known
+      ? `No runner has every label. ${runner.name} lacks the ${labels}`
+      : `No runner has the ${labels}`,
+    fix: {
+      label: `Add to ${runner.name}`,
+      run: () => onAddLabels(runner, missing),
+    },
+  };
+}
+
+function Section({
+  title,
+  note,
+  children,
+}: {
+  title: string;
+  note?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="queue-part">
+      <div className="queue-title">
+        <h2 className="heading">{title}</h2>
+        {note && <span className="small soft">{note}</span>}
+      </div>
+      <ul>{children}</ul>
+    </section>
+  );
+}
+function Row({
+  icon,
+  name,
+  from,
+  say,
+  fix,
+  fixDisabled,
+  time,
+  url,
+  onOpen,
+}: {
+  icon: React.ReactNode;
+  name: string;
+  from: string;
+  say: string;
+  fix?: Fix;
+  fixDisabled?: boolean;
+  time: string;
+  url?: string;
+  onOpen: (url: string) => void;
+}) {
+  return (
+    <li>
+      {icon}
+      <div className="queue-job">
+        <span className="code wrap">{name}</span>
+        <span className="small soft wrap">{from}</span>
+      </div>
+      <div className="queue-say">
+        <span className="wrap">{say}</span>
+        {fix && (
+          <Button small disabled={fixDisabled} onClick={fix.run}>
+            {fix.label}
+          </Button>
+        )}
+      </div>
+      <span className="step-time">{time}</span>
+      {url ? (
+        <Button
+          variant="quiet"
+          small
+          icon="external"
+          iconOnly={`Open ${name} in GitHub`}
+          onClick={() => onOpen(url)}
+        />
+      ) : (
+        <span />
+      )}
+    </li>
+  );
+}
+
+export function QueuePage({
+  state,
+  runners,
+  pending,
+  machine,
+  signedIn,
+  busy,
+  onStart,
+  onAddLabels,
+  onDuplicate,
+  onShow,
+  onSignIn,
+  onError,
+}: {
+  state: QueueState;
+  runners: Runner[];
+  pending: Pending[];
+  machine: string[];
+  signedIn: boolean;
+  busy: boolean;
+  onStart: (runner: Runner) => void;
+  onAddLabels: (runner: Runner, labels: string[]) => void;
+  onDuplicate: (runner: Runner) => void;
+  onShow: (runner: Runner) => void;
+  onSignIn: () => void;
+  onError: (error: string) => void;
+}) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const openUrl = (url: string) =>
+    void invoke("open_job", { url }).catch((e) => onError(message(e)));
+  const { queue, error, refresh } = state;
+  const entries = [...(queue?.jobs ?? [])]
+    .sort((a, b) => (a.since ?? "").localeCompare(b.since ?? ""))
+    .map((job) => sort(job, runners, pending, machine, onStart, onAddLabels));
+  const stuck = entries.filter((entry) => entry.stuck);
+  const waiting = entries.filter((entry) => !entry.stuck);
+  const working = runners.filter((r) => r.running && r.current_job);
+  // Several jobs behind one runner could run side by side on a second one.
+  const alone = waiting.flatMap((entry) => entry.only ?? []);
+  const bottleneck = alone.find((r) => alone.filter((o) => o === r).length > 1);
+  const row = ({ job, say, fix }: Entry, icon: React.ReactNode) => (
+    <Row
+      key={job.link.url}
+      icon={icon}
+      name={job.name}
+      from={join(job.link.workflow, job.link.branch, job.repo)}
+      say={say}
+      fix={fix}
+      fixDisabled={busy}
+      time={took(job.since, now)}
+      url={job.link.url}
+      onOpen={openUrl}
+    />
+  );
+  return (
+    <main className="page scroll">
+      <div className="queue">
+        <div className="stack gap-1">
+          <h1 className="page-title">Queue</h1>
+          <p className="small soft">
+            Jobs waiting for your runners, in every repository that has one
+            here.
+          </p>
+        </div>
+        {!signedIn ? (
+          <Banner
+            title="Connect GitHub to see waiting jobs"
+            action="Connect GitHub"
+            onAction={onSignIn}
+          />
+        ) : error ? (
+          <Banner
+            tone="fail"
+            title="Couldn’t check for waiting jobs"
+            action="Try again"
+            onAction={refresh}
+          >
+            {error}
+          </Banner>
+        ) : (
+          queue?.failed.map(([repo, reason]) => (
+            <Banner key={repo} title={`Couldn’t check ${repo}`}>
+              {reason}
+            </Banner>
+          ))
+        )}
+        {stuck.length > 0 && (
+          <Section
+            title="Can’t run yet"
+            note="No runner of yours can take these as things are."
+          >
+            {stuck.map((entry) =>
+              row(
+                entry,
+                <span className="queue-warn">
+                  <Icon name="warning" />
+                </span>,
+              ),
+            )}
+          </Section>
+        )}
+        {waiting.length > 0 && (
+          <Section
+            title="Waiting"
+            note="Oldest first. GitHub decides the final order."
+          >
+            {waiting.map((entry) =>
+              row(entry, <MarkIcon mark="next" label="Waiting" />),
+            )}
+          </Section>
+        )}
+        {bottleneck && (
+          <div className="queue-tip">
+            <span className="small wrap">
+              Only {bottleneck.name} can take{" "}
+              {alone.filter((r) => r === bottleneck).length} of these jobs, one
+              at a time. A second runner like it could start one now.
+            </span>
+            <Button small icon="copy" onClick={() => onDuplicate(bottleneck)}>
+              Duplicate {bottleneck.name}
+            </Button>
+          </div>
+        )}
+        {signedIn && !error && !entries.length && (
+          <p className="body soft" role="status">
+            {!queue
+              ? "Checking GitHub for waiting jobs…"
+              : "Nothing is waiting. New jobs show here until a runner takes them."}
+          </p>
+        )}
+        {working.length > 0 && (
+          <Section title="Running">
+            {working.map((runner) => (
+              <Row
+                key={runner.id}
+                icon={<MarkIcon mark="now" label="Running" />}
+                name={runner.current_job ?? ""}
+                from={join(
+                  runner.current_link?.workflow,
+                  runner.current_link?.branch,
+                  runner.repo,
+                )}
+                say={runner.name}
+                fix={{ label: "Show", run: () => onShow(runner) }}
+                time={took(runner.current_started, now)}
+                url={runner.current_link?.url}
+                onOpen={openUrl}
+              />
+            ))}
+          </Section>
+        )}
+      </div>
+    </main>
+  );
+}

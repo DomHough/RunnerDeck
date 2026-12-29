@@ -1,5 +1,5 @@
 //! What a runner's job is doing on GitHub, and the output of its steps.
-use super::{err, github, repo_parts, Result};
+use super::{err, github, repo_parts, workflows, Result};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -44,6 +44,10 @@ pub struct Job {
     html_url: String,
     workflow_name: Option<String>,
     head_branch: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    labels: Vec<String>,
     #[serde(default)]
     steps: Vec<Step>,
 }
@@ -128,6 +132,85 @@ pub fn find_running(repo: &str, runner: &str, known: &[&Link]) -> Result<Option<
         running.is_some()
     })?;
     Ok(running)
+}
+/// A job GitHub is holding until a self-hosted runner takes it.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Waiting {
+    repo: String,
+    name: String,
+    link: Link,
+    since: Option<String>,
+    /// GitHub only gives it to a runner that has every one of these.
+    labels: Vec<String>,
+}
+#[derive(Default, Serialize)]
+pub struct Queue {
+    jobs: Vec<Waiting>,
+    /// Repositories that couldn't be checked, with the reason.
+    failed: Vec<(String, String)>,
+    /// How many requests this took, so the next look can keep within GitHub's limit.
+    requests: usize,
+}
+fn waiting_in(repo: &str, jobs: Vec<Job>) -> Vec<Waiting> {
+    jobs.into_iter()
+        .filter(|job| job.status == "queued" && !job.labels.is_empty())
+        .filter(|job| {
+            !job.labels
+                .iter()
+                .any(|label| workflows::github_hosted(label))
+        })
+        .map(|job| Waiting {
+            repo: repo.to_owned(),
+            name: job.name.clone(),
+            link: job.link(),
+            since: job.created_at.clone().or(job.started_at.clone()),
+            labels: job.labels,
+        })
+        .collect()
+}
+fn repo_queue(repo: &str) -> Result<(Vec<Waiting>, usize)> {
+    // A run under way can still have jobs that wait.
+    let mut ids = runs(repo, "status=queued&per_page=50")?;
+    ids.extend(runs(repo, "status=in_progress&per_page=50")?);
+    ids.sort_unstable();
+    ids.dedup();
+    let mut waiting = Vec::new();
+    search(repo, &ids, |jobs| {
+        waiting.extend(waiting_in(repo, jobs));
+        false
+    })?;
+    Ok((waiting, ids.len() + 2))
+}
+pub fn queue(repos: &[String]) -> Queue {
+    let mut queue = Queue::default();
+    for batch in repos.chunks(4) {
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let reads: Vec<_> = batch
+                .iter()
+                .map(|repo| (repo, scope.spawn(move || repo_queue(repo))))
+                .collect();
+            reads
+                .into_iter()
+                .map(|(repo, read)| {
+                    let result = read.join().unwrap_or(Err("Could not read jobs".into()));
+                    (repo, result)
+                })
+                .collect()
+        });
+        for (repo, result) in results {
+            match result {
+                Ok((jobs, requests)) => {
+                    queue.jobs.extend(jobs);
+                    queue.requests += requests;
+                }
+                Err(error) => {
+                    queue.failed.push((repo.clone(), error));
+                    queue.requests += 1;
+                }
+            }
+        }
+    }
+    queue
 }
 /// Jobs this runner finished in the repository's latest runs.
 pub fn finished(repo: &str, runner: &str) -> Result<Vec<Job>> {
@@ -387,6 +470,31 @@ mod tests {
         assert_eq!(jobs[0].started().unwrap(), "2026-12-29 08:00:00Z");
         assert_eq!(seconds("2026-03-01T00:00:00Z"), Some(1_772_323_200));
         assert_eq!(seconds("1970-01-01 00:00:09Z"), Some(9));
+    }
+
+    #[test]
+    fn queue_holds_only_jobs_for_self_hosted_runners() {
+        let job = |status: &str, labels: &[&str]| -> Job {
+            serde_json::from_value(json!({
+                "name": "build", "status": status, "created_at": "2026-12-29T04:13:22Z",
+                "started_at": "2026-12-29T04:13:22Z", "runner_name": null, "conclusion": null,
+                "completed_at": null, "workflow_name": "CI", "head_branch": "main",
+                "html_url": "https://github.com/o/r/actions/runs/1/job/2", "labels": labels
+            }))
+            .unwrap()
+        };
+        let waiting = waiting_in(
+            "o/r",
+            vec![
+                job("queued", &["self-hosted", "macOS"]),
+                job("in_progress", &["self-hosted", "macOS"]),
+                job("queued", &["ubuntu-latest"]),
+                job("queued", &[]),
+            ],
+        );
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].labels, ["self-hosted", "macOS"]);
+        assert_eq!(waiting[0].since.as_deref(), Some("2026-12-29T04:13:22Z"));
     }
 
     #[test]

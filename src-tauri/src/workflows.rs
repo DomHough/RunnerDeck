@@ -113,7 +113,7 @@ fn parse(file: &str, text: &str) -> Vec<Requirement> {
 }
 
 /// `ubuntu-latest`, `windows-2025`, `macos-15-intel` and the like are GitHub's own machines.
-fn github_hosted(label: &str) -> bool {
+pub fn github_hosted(label: &str) -> bool {
     let label = label.to_ascii_lowercase();
     ["ubuntu-", "windows-", "macos-"].iter().any(|os| {
         label.strip_prefix(os).is_some_and(|version| {

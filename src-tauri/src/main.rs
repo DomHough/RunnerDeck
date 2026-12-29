@@ -1129,6 +1129,12 @@ async fn runner_job(id: String, running: bool) -> Result<Option<activity::Job>> 
         .map_err(err)?
 }
 #[tauri::command]
+async fn job_queue(repos: Vec<String>) -> Result<activity::Queue> {
+    tauri::async_runtime::spawn_blocking(move || activity::queue(&repos))
+        .await
+        .map_err(err)
+}
+#[tauri::command]
 async fn link_history(id: String) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || link_history_impl(&id))
         .await
@@ -1256,6 +1262,7 @@ fn main() {
             workflow_requirements,
             machine_labels,
             runner_job,
+            job_queue,
             link_history,
             step_output,
             open_job,
