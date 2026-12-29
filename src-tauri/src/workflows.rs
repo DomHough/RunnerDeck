@@ -56,6 +56,33 @@ pub fn requirements(repo: &str) -> Result<Vec<Requirement>> {
     Ok(all)
 }
 
+/// Whether a workflow could need a self-hosted runner. `read` gets a workflow it calls from the
+/// same repository. In doubt it does.
+pub fn may_need_own_runner(
+    path: &str,
+    read: &mut dyn FnMut(&str) -> Option<String>,
+    depth: usize,
+) -> bool {
+    let Some(text) = read(path) else {
+        return true;
+    };
+    if !parse("", &text).is_empty() {
+        return true;
+    }
+    let Ok(workflow) = serde_yaml_ng::from_str::<Value>(&text) else {
+        return true;
+    };
+    let jobs = workflow.get("jobs").and_then(Value::as_mapping);
+    jobs.into_iter()
+        .flat_map(|jobs| jobs.values())
+        .filter_map(|job| job.get("uses").and_then(Value::as_str))
+        .any(|call| match call.strip_prefix("./") {
+            // GitHub allows ten levels. That deep, assuming it does costs nothing.
+            Some(path) if depth < 4 => may_need_own_runner(path, read, depth + 1),
+            _ => true,
+        })
+}
+
 fn parse(file: &str, text: &str) -> Vec<Requirement> {
     // GitHub uses the path for a workflow without a name.
     let path = format!(".github/workflows/{file}");
@@ -298,6 +325,32 @@ jobs:
         let job = "jobs:\n  a: { runs-on: mac-mini }\n";
         assert_eq!(parse("ci.yml", &format!("name: CI\n{job}"))[0].name, "CI");
         assert_eq!(parse("ci.yml", job)[0].name, ".github/workflows/ci.yml");
+    }
+
+    #[test]
+    fn tells_which_workflows_can_need_a_runner() {
+        let needs = |jobs: &str| {
+            let mut read = |path: &str| match path {
+                "main.yml" => Some(format!("jobs:\n  {jobs}\n")),
+                "hosted.yml" => Some("jobs: { a: { runs-on: ubuntu-latest } }".to_owned()),
+                "own.yml" => Some("jobs: { a: { runs-on: self-hosted } }".to_owned()),
+                _ => None,
+            };
+            may_need_own_runner("main.yml", &mut read, 0)
+        };
+        for hosted in ["a: { runs-on: ubuntu-latest }", "a: { uses: ./hosted.yml }"] {
+            assert!(!needs(hosted), "{hosted}");
+        }
+        for own in [
+            "a: { runs-on: ubuntu-latest }\n  b: { runs-on: self-hosted }",
+            "a: { runs-on: '${{ inputs.where }}' }",
+            "a: { uses: ./own.yml }",
+            "a: { uses: ./gone.yml }",
+            "a: { uses: ./main.yml }",
+            "a: { uses: other/repo/.github/workflows/build.yml@v1 }",
+        ] {
+            assert!(needs(own), "{own}");
+        }
     }
 
     #[test]

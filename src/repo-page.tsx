@@ -11,6 +11,7 @@ import {
 } from "./api";
 import { check, machineWords, useWorkflows } from "./labels";
 import {
+  HeldRows,
   QueueRow,
   sortQueue,
   useNow,
@@ -117,6 +118,8 @@ export function RepoPage({
     queue.queue?.jobs.filter((job) => sameLabel(job.repo, repo)),
     context,
   );
+  const held =
+    queue.queue?.held.filter((item) => sameLabel(item.repo, repo)) ?? [];
   const unchecked =
     queue.error ||
     queue.queue?.failed.find(([other]) => sameLabel(other, repo))?.[1];
@@ -204,10 +207,12 @@ export function RepoPage({
                     : join(
                         waiting.length > 0 && `${waiting.length} waiting`,
                         stuck.length > 0 && `${stuck.length} can’t run yet`,
+                        held.length > 0 &&
+                          `${held.length} held by ${held.length === 1 ? "its" : "their"} workflow`,
                       ) || "Nothing is waiting."}
             </span>
           </div>
-          {stuck.length + waiting.length > 0 && (
+          {stuck.length + waiting.length + held.length > 0 && (
             <ul>
               {[...stuck, ...waiting].map((entry) => (
                 <QueueRow
@@ -218,6 +223,12 @@ export function RepoPage({
                   onOpen={(url) => open("open_job", { url })}
                 />
               ))}
+              <HeldRows
+                held={held}
+                runners={context.runners}
+                now={now}
+                onOpen={(url) => open("open_job", { url })}
+              />
             </ul>
           )}
         </section>

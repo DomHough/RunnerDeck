@@ -14,13 +14,14 @@ import type { Theme } from "./theme";
 import { join, time, took } from "./time";
 import { Button, Icon, RESULTS, Segmented } from "./ui";
 
-type Mark = "done" | "fail" | "now" | "next" | "skip";
+type Mark = "done" | "fail" | "now" | "next" | "skip" | "held";
 const MARK_WORDS: Record<Mark, string> = {
   done: "Succeeded",
   fail: "Failed",
   now: "Running",
   next: "Waiting",
   skip: "Skipped",
+  held: "Held",
 };
 export function MarkIcon({ mark, label }: { mark: Mark; label: string }) {
   if (mark === "now")
@@ -51,6 +52,7 @@ export function MarkIcon({ mark, label }: { mark: Mark; label: string }) {
     done: "M5 8.3l2.1 2.1L11 6.2",
     fail: "M5.7 5.7l4.6 4.6M10.3 5.7l-4.6 4.6",
     skip: "M5.5 10.5l5-5",
+    held: "M6.6 6.4v3.2M9.4 6.4v3.2",
     next: undefined,
   }[mark];
   return (

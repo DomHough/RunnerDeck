@@ -133,7 +133,7 @@ On GitHub, open **Actions → RunnerDeck demo → Run workflow**. Select the def
 
 | To… | In RunnerDeck |
 | --- | --- |
-| Find a waiting job | Open **Queue** to see which runners match, which are stopped and what labels are missing. GitHub decides which eligible runner receives the job. |
+| Find a waiting job | Open **Queue** to see which runners match, which are stopped and what labels are missing. It also lists runs that their workflow’s `concurrency` setting holds back, and the run each one waits for. GitHub decides which eligible runner receives the job. |
 | Inspect a build | Select a runner. **Job** shows steps, **History** lists its last 100 jobs and **Runner output** shows local runner logs. **Open in GitHub** opens the job online. |
 | Compare workflows | Select a repository name in the sidebar to see local job counts, typical wait times, failures and which runners match each workflow. |
 | Run more jobs at once | Select **Duplicate** to reuse a runner’s settings, or set **How many** to create up to 10 runners. Each has its own workspace and shares the computer’s resources. |

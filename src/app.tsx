@@ -256,6 +256,8 @@ export function App() {
       labels: labelsOf(r),
       service: r.service,
     });
+  const queued =
+    (queue.queue?.jobs.length ?? 0) + (queue.queue?.held.length ?? 0);
   const queueContext: QueueContext = {
     runners,
     pending,
@@ -429,8 +431,7 @@ export function App() {
               <Icon name="list" />
               <span>Queue</span>
               <span className="small soft">
-                {!!queue.queue?.jobs.length &&
-                  `${queue.queue.jobs.length} waiting`}
+                {!!queued && `${queued} waiting`}
               </span>
             </button>
           </div>

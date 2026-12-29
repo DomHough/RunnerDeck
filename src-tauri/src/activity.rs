@@ -1,10 +1,11 @@
 //! What a runner's job is doing on GitHub, and the output of its steps.
-use super::{err, github, repo_parts, workflows, Result};
+use super::{concurrency, err, github, repo_parts, workflows, Result};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     cmp::Reverse,
+    collections::HashMap,
     fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -26,6 +27,10 @@ pub struct Link {
 impl Link {
     fn job_id(&self) -> Option<u64> {
         self.url.rsplit_once("/job/")?.1.parse().ok()
+    }
+    fn run_id(&self) -> Option<u64> {
+        let (_, rest) = self.url.split_once("/actions/runs/")?;
+        rest.split('/').next()?.parse().ok()
     }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -165,9 +170,19 @@ pub struct Waiting {
     /// GitHub only gives it to a runner that has every one of these.
     labels: Vec<String>,
 }
+/// A run, or one of its jobs, that its workflow's `concurrency` setting holds back.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Held {
+    repo: String,
+    name: String,
+    link: Link,
+    since: Option<String>,
+    place: concurrency::Place,
+}
 #[derive(Default, Serialize)]
 pub struct Queue {
     jobs: Vec<Waiting>,
+    held: Vec<Held>,
     /// Repositories that couldn't be checked, with the reason.
     failed: Vec<(String, String)>,
     /// How many requests this took, so the next look can keep within GitHub's limit.
@@ -186,37 +201,79 @@ fn waiting_in(repo: &str, jobs: Vec<Job>) -> Vec<Waiting> {
         })
         .collect()
 }
-fn repo_queue(repo: &str, requests: &AtomicUsize) -> Result<Vec<Waiting>> {
-    // A run under way can still have jobs that wait.
-    repo_parts(repo)?;
-    let mut ids = Vec::new();
-    for status in ["queued", "in_progress"] {
-        requests.fetch_add(1, Ordering::Relaxed);
-        let response = github::api(
-            Method::GET,
-            &format!("repos/{repo}/actions/runs?status={status}&per_page=100"),
-        )?;
-        let runs = response["workflow_runs"]
-            .as_array()
-            .ok_or("Invalid GitHub workflow runs response")?;
-        if response["total_count"]
-            .as_u64()
-            .is_some_and(|n| n > runs.len() as u64)
-        {
-            return Err(format!(
-                "More than 100 {status} runs. Check the full queue on GitHub."
-            ));
-        }
-        ids.extend(runs.iter().filter_map(|r| r["id"].as_u64()));
+fn runs_with(repo: &str, status: &str, requests: &AtomicUsize) -> Result<Vec<concurrency::Run>> {
+    requests.fetch_add(1, Ordering::Relaxed);
+    let mut response = github::api(
+        Method::GET,
+        &format!("repos/{repo}/actions/runs?status={status}&per_page=100"),
+    )?;
+    let total = response["total_count"].as_u64();
+    let runs: Vec<concurrency::Run> =
+        serde_json::from_value(response["workflow_runs"].take()).map_err(err)?;
+    if total.is_some_and(|n| n > runs.len() as u64) {
+        return Err(format!(
+            "More than 100 {status} runs. Check the full queue on GitHub."
+        ));
     }
+    Ok(runs)
+}
+fn repo_queue(repo: &str, requests: &AtomicUsize) -> Result<(Vec<Waiting>, Vec<Held>)> {
+    repo_parts(repo)?;
+    // A run under way can still have jobs that wait.
+    let mut titles = HashMap::new();
+    for status in ["queued", "in_progress"] {
+        let runs = runs_with(repo, status, requests)?;
+        titles.extend(runs.iter().map(|run| (run.id, run.title())));
+    }
+    let pending = runs_with(repo, "pending", requests)?;
+    let mut ids: Vec<u64> = titles.keys().copied().collect();
     ids.sort_unstable();
-    ids.dedup();
     let mut waiting = Vec::new();
+    let mut held_jobs = Vec::new();
     search(repo, &ids, requests, |jobs| {
-        waiting.extend(waiting_in(repo, jobs));
+        let (held, others): (Vec<_>, Vec<_>) =
+            jobs.into_iter().partition(|job| job.status == "pending");
+        held_jobs.extend(held);
+        waiting.extend(waiting_in(repo, others));
         false
     })?;
-    Ok(waiting)
+    let mut held = Vec::new();
+    for run in pending {
+        if !concurrency::may_need_own_runner(repo, &run, requests) {
+            continue;
+        }
+        held.push(Held {
+            repo: repo.to_owned(),
+            name: run.title(),
+            place: concurrency::place(repo, run.id, None, &titles, requests),
+            since: run.created_at,
+            link: Link {
+                url: run.html_url,
+                workflow: String::new(),
+                branch: run.head_branch.unwrap_or_default(),
+                queued: None,
+            },
+        });
+    }
+    // The setting can also be on a single job of a run that is under way.
+    for job in held_jobs {
+        if workflows::hosted_only(&job.labels) {
+            continue;
+        }
+        let link = job.link();
+        let place = match (link.run_id(), link.job_id()) {
+            (Some(run), Some(id)) => concurrency::place(repo, run, Some(id), &titles, requests),
+            _ => concurrency::Place::default(),
+        };
+        held.push(Held {
+            repo: repo.to_owned(),
+            name: job.name,
+            link,
+            since: job.created_at,
+            place,
+        });
+    }
+    Ok((waiting, held))
 }
 pub fn queue(repos: &[String]) -> Queue {
     let mut queue = Queue::default();
@@ -237,8 +294,9 @@ pub fn queue(repos: &[String]) -> Queue {
         });
         for (repo, result) in results {
             match result {
-                Ok(jobs) => {
+                Ok((jobs, held)) => {
                     queue.jobs.extend(jobs);
+                    queue.held.extend(held);
                 }
                 Err(error) => {
                     queue.failed.push((repo.clone(), error));
@@ -418,7 +476,7 @@ fn readable(line: &str) -> Option<String> {
         _ => Some(message.to_owned()),
     }
 }
-/// Only a job or one of its steps on GitHub may be opened.
+/// Only a run, a job or one of its steps on GitHub may be opened.
 pub fn is_job_url(url: &str) -> bool {
     let Some(path) = url.strip_prefix("https://github.com/") else {
         return false;
@@ -427,8 +485,15 @@ pub fn is_job_url(url: &str) -> bool {
     let number = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
     let parts: Vec<&str> = path.split('/').collect();
     let step: Vec<&str> = step.split(':').collect();
-    matches!(parts[..], [owner, repo, "actions", "runs", run, "job", job]
-        if repo_parts(&format!("{owner}/{repo}")).is_ok() && number(run) && number(job))
+    let (repo, run) = match parts[..] {
+        [owner, repo, "actions", "runs", run, "job", job] if number(job) => {
+            (format!("{owner}/{repo}"), run)
+        }
+        [owner, repo, "actions", "runs", run] => (format!("{owner}/{repo}"), run),
+        _ => return false,
+    };
+    repo_parts(&repo).is_ok()
+        && number(run)
         && matches!(step[..], ["step", step, line] if number(step) && number(line))
 }
 
@@ -539,8 +604,10 @@ mod tests {
         let job = "https://github.com/o/r/actions/runs/12/job/34";
         assert!(is_job_url(job));
         assert!(is_job_url(&format!("{job}#step:6:1")));
+        assert!(is_job_url("https://github.com/o/r/actions/runs/12"));
         for url in [
-            "https://github.com/o/r/actions/runs/12",
+            "https://github.com/o/r/actions/runs",
+            "https://github.com/o/r/actions/runs/12/delete",
             "https://github.com.evil.test/o/r/actions/runs/12/job/34",
             "https://github.com/o/r/actions/runs/12/job/34 --help",
             "https://github.com/o/r/actions/runs/12/job/34#x",
