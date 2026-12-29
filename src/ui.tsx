@@ -248,6 +248,50 @@ export function RunnerRow({
   );
 }
 
+const PENDING = {
+  installing: "Installing",
+  waiting: "Waiting to install",
+  failed: "Setup failed",
+  held: "Not installed",
+};
+/** A runner that is still being set up. It can't be started or stopped yet. */
+export function PendingRow({
+  name,
+  state,
+  selected,
+  onSelect,
+}: {
+  name: string;
+  state: keyof typeof PENDING;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  return (
+    <div className={cx("rd-row", selected && "rd-row-on")}>
+      <button
+        type="button"
+        className="rd-row-main"
+        aria-current={selected || undefined}
+        onClick={onSelect}
+      >
+        {state === "installing" ? (
+          <span className="rd-spin pending-mark" aria-hidden />
+        ) : state === "failed" ? (
+          <span className="pending-mark step-failed">
+            <Icon name="warning" size={14} />
+          </span>
+        ) : (
+          <Glyph state="stopped" />
+        )}
+        <span className="rd-row-text">
+          <span className="rd-row-name">{name}</span>
+          <span className="rd-row-sub">{PENDING[state]}</span>
+        </span>
+      </button>
+    </div>
+  );
+}
+
 export function Segmented<T extends string>({
   label,
   options,

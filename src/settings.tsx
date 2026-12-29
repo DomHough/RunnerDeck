@@ -48,6 +48,7 @@ export function Settings({
   version,
   root,
   updates,
+  settingUp,
   choice,
   onTheme,
   onSignIn,
@@ -60,6 +61,8 @@ export function Settings({
   version: string;
   root: string;
   updates: Updates;
+  /** Updating restarts RunnerDeck, which would cut off runners being set up. */
+  settingUp: boolean;
   choice: ThemeChoice;
   onTheme: (choice: ThemeChoice) => void;
   onSignIn: () => void;
@@ -113,6 +116,10 @@ export function Settings({
                 <span className="label">{title}</span>
                 <span className="small soft wrap" role="status">
                   {note}
+                  {settingUp &&
+                    release?.installable &&
+                    release.newer &&
+                    " You can update once your new runners are ready."}
                 </span>
               </div>
               <div className="row gap-2">
@@ -130,6 +137,7 @@ export function Settings({
                       <Button
                         variant="primary"
                         busy={installing}
+                        disabled={settingUp}
                         onClick={() => updates.install(release.version)}
                       >
                         {installing

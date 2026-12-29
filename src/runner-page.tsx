@@ -26,6 +26,7 @@ export function RunnerPage({
   onToggle,
   onMode,
   onRemove,
+  onDuplicate,
   onAddLabel,
   onRemoveLabel,
   onSignIn,
@@ -45,6 +46,7 @@ export function RunnerPage({
   onToggle: () => void;
   onMode: (service: boolean) => void;
   onRemove: () => void;
+  onDuplicate: () => void;
   onAddLabel: (text: string) => Promise<boolean>;
   onRemoveLabel: (label: string) => void;
   onSignIn: () => void;
@@ -77,6 +79,11 @@ export function RunnerPage({
           <Button variant="danger" disabled={busy} onClick={onRemove}>
             Remove
           </Button>
+          {runner.registered && (
+            <Button icon="copy" onClick={onDuplicate}>
+              Duplicate
+            </Button>
+          )}
           {state === "stopped" && (
             <Button
               variant="primary"

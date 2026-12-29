@@ -243,6 +243,10 @@ fn between(log: &str, from: &str, to: Option<&str>) -> String {
             Some((at, text)) => {
                 let at = second(at);
                 inside = at >= from && to.as_ref().is_none_or(|to| at <= *to);
+                if at == from && text.starts_with("##[group]Run ") {
+                    // The step before can end in the same second. This is where this one begins.
+                    lines.clear();
+                }
                 text
             }
             None => line,
@@ -313,7 +317,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const LOG: &str = "\u{feff}2026-12-29T08:04:31.1000000Z ##[group]Run npm test
+    const LOG: &str = "\u{feff}2026-12-29T08:04:31.0000000Z the step before
+2026-12-29T08:04:31.1000000Z ##[group]Run npm test
 2026-12-29T08:04:31.2000000Z \u{1b}[36;1mnpm test\u{1b}[0m
 2026-12-29T08:04:31.2000000Z ##[endgroup]
 2026-12-29T08:04:40.0000000Z 10%\r100%

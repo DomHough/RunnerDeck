@@ -442,25 +442,6 @@ ul {
   scrollbar-width: thin;
   scrollbar-color: var(--console-soft) transparent;
 }
-
-.page-slot {
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-}
-.page-slot[hidden] {
-  display: none;
-}
-.page-slot > .page {
-  min-height: 0;
-}
-.page-notice {
-  flex: none;
-  padding: 24px 32px 12px;
-}
-
 .name-and-count {
   display: flex;
   align-items: flex-start;
@@ -683,4 +664,35 @@ button.step:focus-visible .step-go {
 }
 .job-note {
   padding: 12px 8px 4px;
+}
+
+.pending-mark {
+  flex: none;
+  margin-top: 3px;
+}
+.setup {
+  max-width: 520px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.setup-list {
+  padding: 20px;
+  background: var(--rail);
+  border-radius: var(--radius-lg);
+}
+
+.page-slot {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.page-slot > .page {
+  min-height: 0;
+}
+.page-notice {
+  flex: none;
+  padding: 24px 32px 12px;
 }

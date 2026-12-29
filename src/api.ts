@@ -50,8 +50,9 @@ export type Registration = {
   labels: string;
   service: boolean;
 };
-/** Runners being set up from one form, one after another. */
+/** Runners registered from one form. They are set up in the background, one after another. */
 export type Batch = Omit<Registration, "name"> & {
+  id: number;
   names: string[];
   /** How many are finished. The next one is under way, or stopped with `error`. */
   done: number;

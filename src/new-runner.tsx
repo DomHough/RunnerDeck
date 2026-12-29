@@ -3,11 +3,9 @@ import {
   invoke,
   message,
   PLATFORM,
-  splitLabels,
   startHint,
   type Platform,
   type Batch,
-  type Runner,
 } from "./api";
 import { LabelChips, LabelPicker, useWorkflows, withLabels } from "./labels";
 import { Button, Icon, Segmented, TextField } from "./ui";
@@ -33,11 +31,9 @@ function RepoName({ repo }: { repo: string }) {
 /** A searchable list until a repository is set, then its name with an X to change it. */
 function RepoField({
   value,
-  disabled,
   onChange,
 }: {
   value: string;
-  disabled: boolean;
   onChange: (repo: string) => void;
 }) {
   const [repos, setRepos] = useState<string[]>();
@@ -80,7 +76,6 @@ function RepoField({
             small
             icon="close"
             iconOnly="Change repository"
-            disabled={disabled}
             onClick={() => choose("")}
           />
         </div>
@@ -175,18 +170,25 @@ function RepoField({
 }
 
 /** The next number after the highest one this repository already uses. */
-export function nextName(repo: string, runners: Runner[]) {
-  if (!repo) return "";
-  const stem = split(repo)[1].slice(0, 50);
-  const used = runners
+export type Used = { repo: string; name: string };
+const usedIn = (repo: string, used: Used[]) =>
+  used
     .filter((r) => r.repo.toLowerCase() === repo.toLowerCase())
-    .map((r) => r.name)
-    .filter((name) => name.toLowerCase().startsWith(`${stem.toLowerCase()}-`))
-    .map((name) => name.slice(stem.length + 1))
+    .map((r) => r.name);
+function countOn(stem: string, names: string[], from: number) {
+  const start = `${stem.toLowerCase()}-`;
+  const numbers = names
+    .filter((name) => name.toLowerCase().startsWith(start))
+    .map((name) => name.slice(start.length))
     .filter((end) => /^\d{1,6}$/.test(end))
     .map(Number);
-  return `${stem}-${String(Math.max(0, ...used) + 1).padStart(2, "0")}`;
+  return `${stem}-${String(Math.max(from, ...numbers) + 1).padStart(2, "0")}`;
 }
+export const nextName = (repo: string, used: Used[]) =>
+  repo ? countOn(split(repo)[1].slice(0, 50), usedIn(repo, used), 0) : "";
+/** `ios-tests` is taken to be the first, so its copy is `ios-tests-02`. */
+export const duplicateName = ({ repo, name }: Used, used: Used[]) =>
+  countOn(name.replace(/-?\d{1,6}$/, "") || name, usedIn(repo, used), 1);
 
 const MOST = 10;
 /**
@@ -216,11 +218,9 @@ function listNames(names: string[]) {
 
 function Count({
   value,
-  disabled,
   onChange,
 }: {
   value: number;
-  disabled: boolean;
   onChange: (count: number) => void;
 }) {
   // What is being typed, until it is left. It can be empty or too high for a moment.
@@ -233,7 +233,7 @@ function Count({
     <button
       type="button"
       aria-label={label}
-      disabled={disabled || value + by < 1 || value + by > MOST}
+      disabled={value + by < 1 || value + by > MOST}
       onClick={() => set(value + by)}
     >
       <Icon name={icon} />
@@ -250,7 +250,6 @@ function Count({
           autoComplete="off"
           aria-label="How many runners"
           value={text ?? String(value)}
-          disabled={disabled}
           onChange={(e) => {
             const next = e.target.value.replace(/\D/g, "").slice(0, 2);
             setText(next);
@@ -274,110 +273,54 @@ function Count({
   );
 }
 
-/** Takes the place of the explanation while several runners are set up. */
-function Progress({ batch }: { batch: Batch }) {
-  const { names, done, error, service } = batch;
-  return (
-    <>
-      <h2 className="heading">
-        {error
-          ? `${done} of ${names.length} runners are ready`
-          : `Setting up ${names.length} runners`}
-      </h2>
-      <ul className="steps" aria-live="polite">
-        {names.map((name, i) => {
-          const failed = i === done && !!error;
-          return (
-            <li key={name} data-on={i <= done}>
-              {i < done ? (
-                <Icon name="check" />
-              ) : failed ? (
-                <span className="step-failed">
-                  <Icon name="warning" />
-                </span>
-              ) : i === done ? (
-                <span className="rd-spin" aria-hidden />
-              ) : (
-                <span aria-hidden />
-              )}
-              <span className="code wrap">{name}</span>
-              <span className="small">
-                {i < done
-                  ? "Ready"
-                  : failed
-                    ? "Failed"
-                    : i === done
-                      ? "Installing"
-                      : error
-                        ? "Not started"
-                        : "Waiting"}
-              </span>
-              {failed && <span className="small step-why wrap">{error}</span>}
-            </li>
-          );
-        })}
-      </ul>
-      <p className="small soft">
-        {error
-          ? "Runners that are ready stay. Trying again carries on with the rest."
-          : service
-            ? "Each one starts as soon as it is ready."
-            : "Start each one when you need it."}
-      </p>
-    </>
-  );
-}
+/** What the form starts with, when it isn't empty. */
+export type Prefill = {
+  title: string;
+  hint: string;
+  repo: string;
+  name: string;
+  count: number;
+  labels: string[];
+  service: boolean;
+};
 
 export function NewRunner({
   platform,
   machine,
-  runners,
+  used,
   root,
   others,
-  batch,
-  blocked,
+  prefill,
   onRegister,
   onCancel,
-  onStop,
 }: {
   platform: Platform;
   machine: string[];
-  runners: Runner[];
+  /** Runners on this computer, and those still being set up. */
+  used: Used[];
   root: string;
   others: string[];
-  /** What this form is setting up. It stays locked until that finishes or is stopped. */
-  batch?: Batch;
-  /** Another change is still running. */
-  blocked: boolean;
-  onRegister: (batch: Batch) => void;
+  prefill?: Prefill;
+  onRegister: (batch: Omit<Batch, "id" | "done">) => void;
   onCancel: () => void;
-  /** Keeps the runners that are ready and gives up on the rest. */
-  onStop: (batch: Batch) => void;
 }) {
-  const failed = !!batch?.error;
-  const installing = !!batch;
-  // Signing in again replaces this page, so a batch under way fills the form back in.
-  const [count, setCount] = useState(batch?.names.length ?? 1);
-  const [repo, setRepo] = useState(batch?.repo ?? "");
-  const [typedName, setTypedName] = useState<string>();
-  const [labels, setLabels] = useState(() => splitLabels(batch?.labels ?? ""));
+  const [count, setCount] = useState(prefill?.count ?? 1);
+  const [repo, setRepo] = useState(prefill?.repo ?? "");
+  const [typedName, setTypedName] = useState(prefill?.name);
+  const [labels, setLabels] = useState(prefill?.labels ?? []);
   const [draft, setDraft] = useState("");
   // A Windows service needs administrator rights, so it isn't the default there.
-  const [service, setService] = useState(batch?.service);
+  const [service, setService] = useState(prefill?.service);
   const asService = service ?? platform !== "windows";
   const workflows = useWorkflows(repo, true);
-  const suggested = nextName(repo, runners);
-  const used = runners
-    .filter((r) => r.repo.toLowerCase() === repo.toLowerCase())
-    .map((r) => r.name);
-  // Finished runners would push the suggestion on, so a batch keeps the name it began with.
-  const value = batch ? batch.names[0] : (typedName ?? suggested);
+  const suggested = nextName(repo, used);
+  const value = typedName ?? suggested;
   const name = value.trim();
-  const names = batch?.names ?? copyNames(name, count, used);
+  const inRepo = usedIn(repo, used);
+  const names = copyNames(name, count, inRepo);
   const taken =
-    !batch &&
     count === 1 &&
-    used.some((other) => other.toLowerCase() === name.toLowerCase());
+    inRepo.some((other) => other.toLowerCase() === name.toLowerCase());
   const nameError =
     name && (!/^[\w.-]+$/.test(name) || name === "." || name === "..")
       ? "Use letters, numbers, dots, dashes or underscores."
@@ -386,36 +329,29 @@ export function NewRunner({
         : taken
           ? "This repository already has a runner with that name."
           : undefined;
-  // In a narrow window the progress sits below the button that starts it.
-  const steps = useRef<HTMLElement>(null);
-  const showing = !!batch && count > 1;
-  useEffect(() => {
-    if (showing) steps.current?.scrollIntoView({ block: "nearest" });
-  }, [showing, failed]);
   const slash = root.includes("\\") ? "\\" : "/";
   return (
     <main className="page scroll">
-      <h1 className="page-title new-title">New runner</h1>
+      <div className="stack gap-1 new-title">
+        <h1 className="page-title wrap">{prefill?.title ?? "New runner"}</h1>
+        {prefill && <p className="small soft">{prefill.hint}</p>}
+      </div>
       <div className="new">
         <form
           className="new-form"
           onSubmit={(e) => {
             e.preventDefault();
-            if (batch) return failed ? onRegister(batch) : undefined;
-            if (!repo || !name || nameError || blocked) return;
+            if (!repo || !name || nameError) return;
             const all = withLabels(labels, machine, draft);
-            setLabels(all);
-            setDraft("");
             onRegister({
               repo,
               names,
-              done: 0,
               labels: all.join(","),
               service: asService,
             });
           }}
         >
-          <RepoField value={repo} disabled={installing} onChange={setRepo} />
+          <RepoField value={repo} onChange={setRepo} />
           <div className="rd-field">
             <div className="name-and-count">
               <TextField
@@ -423,11 +359,10 @@ export function NewRunner({
                 mono
                 placeholder={suggested || "Choose a repository first"}
                 value={value}
-                disabled={installing}
                 error={nameError}
                 onChange={setTypedName}
               />
-              <Count value={count} disabled={installing} onChange={setCount} />
+              <Count value={count} onChange={setCount} />
             </div>
             <span className="small soft wrap">
               {count === 1 ? (
@@ -449,7 +384,7 @@ export function NewRunner({
               <LabelChips
                 machine={machine}
                 labels={labels}
-                disabled={installing}
+                disabled={false}
                 onRemove={(label) =>
                   setLabels(labels.filter((other) => other !== label))
                 }
@@ -468,7 +403,7 @@ export function NewRunner({
               machine={machine}
               labels={labels}
               others={others}
-              disabled={installing}
+              disabled={false}
               draft={draft}
               onDraft={setDraft}
               onAdd={(text) => {
@@ -495,7 +430,6 @@ export function NewRunner({
               label="Starts"
               options={MODES}
               value={asService ? "service" : "foreground"}
-              disabled={installing}
               onChange={(mode) => setService(mode === "service")}
             />
             <span className="small soft">{startHint(platform, asService)}</span>
@@ -504,64 +438,47 @@ export function NewRunner({
             <Button
               type="submit"
               variant="primary"
-              busy={installing && !failed}
-              disabled={blocked || !repo || !name || !!nameError}
+              disabled={!repo || !name || !!nameError}
             >
-              {failed
-                ? "Try again"
-                : batch && count > 1
-                  ? `Installing ${batch.done + 1} of ${count}`
-                  : batch
-                    ? "Installing runner"
-                    : count > 1
-                      ? `Register ${count} runners`
-                      : "Register runner"}
+              {count > 1 ? `Register ${count} runners` : "Register runner"}
             </Button>
-            <Button
-              variant="quiet"
-              disabled={installing && !failed}
-              onClick={() => (batch ? onStop(batch) : onCancel())}
-            >
-              {failed ? "Stop here" : "Cancel"}
+            <Button variant="quiet" onClick={onCancel}>
+              Cancel
             </Button>
           </div>
         </form>
-        <aside ref={steps} className="new-steps">
-          {showing ? (
-            <Progress batch={batch} />
-          ) : (
-            <>
-              <h2 className="heading">When you register</h2>
-              <ol className="body">
-                <li>
-                  RunnerDeck downloads GitHub’s official runner and verifies its
-                  checksum.
-                </li>
-                <li>
-                  It registers {count > 1 ? `${count} runners` : "the runner"}{" "}
-                  with{" "}
-                  {repo ? (
-                    <span className="code ink wrap">{repo}</span>
-                  ) : (
-                    "the repository you choose"
-                  )}
-                  .
-                </li>
-                <li>
-                  {count > 1
-                    ? "It installs each one into its own folder in"
-                    : "It installs into"}{" "}
-                  <span className="code ink wrap">
-                    {[
-                      root,
-                      ...(repo || "…").split("/"),
-                      ...(count > 1 ? [] : [name || "…"]),
-                    ].join(slash)}
-                  </span>
-                </li>
-              </ol>
-            </>
-          )}
+        <aside className="new-steps">
+          <h2 className="heading">When you register</h2>
+          <ol className="body">
+            <li>
+              RunnerDeck downloads GitHub’s official runner and verifies its
+              checksum.
+            </li>
+            <li>
+              It registers {count > 1 ? `${count} runners` : "the runner"} with{" "}
+              {repo ? (
+                <span className="code ink wrap">{repo}</span>
+              ) : (
+                "the repository you choose"
+              )}
+              .
+            </li>
+            <li>
+              {count > 1
+                ? "It installs each one into its own folder in"
+                : "It installs into"}{" "}
+              <span className="code ink wrap">
+                {[
+                  root,
+                  ...(repo || "…").split("/"),
+                  ...(count > 1 ? [] : [name || "…"]),
+                ].join(slash)}
+              </span>
+            </li>
+          </ol>
+          <p className="small soft">
+            This happens in the background. You can carry on using RunnerDeck.
+          </p>
         </aside>
       </div>
     </main>

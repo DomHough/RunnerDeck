@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -25,6 +25,10 @@ const META: &str = ".runnerdeck.json";
 const OUTPUT: &str = "runnerdeck.log";
 const RELEASE_REPO: &str = "DomHough/RunnerDeck";
 static LOCK: Mutex<()> = Mutex::new(());
+/// Setting up a runner takes minutes, so it runs outside `LOCK`, one at a time under this.
+static SETUP: Mutex<()> = Mutex::new(());
+/// Folders being set up. Nothing else may read or change them until they are ready.
+static SETTING_UP: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -439,7 +443,7 @@ fn discover() -> Result<Snapshot> {
     for owner in children(&base) {
         for repo in children(&owner) {
             for dir in children(&repo) {
-                if safe_location(&dir).is_err() {
+                if safe_location(&dir).is_err() || is_setting_up(&dir) {
                     continue;
                 }
                 if !dir.join(META).exists() && dir.join(".runner").exists() {
@@ -704,7 +708,31 @@ fn validate_labels(labels: &str) -> Result<()> {
     }
     Ok(())
 }
+fn folder_key(dir: &Path) -> String {
+    dir.to_string_lossy().to_lowercase()
+}
+fn is_setting_up(dir: &Path) -> bool {
+    SETTING_UP
+        .lock()
+        .is_ok_and(|folders| folders.contains(&folder_key(dir)))
+}
+struct SettingUp(String);
+impl SettingUp {
+    fn begin(dir: &Path) -> Result<Self> {
+        let key = folder_key(dir);
+        SETTING_UP.lock().map_err(err)?.insert(key.clone());
+        Ok(Self(key))
+    }
+}
+impl Drop for SettingUp {
+    fn drop(&mut self) {
+        if let Ok(mut folders) = SETTING_UP.lock() {
+            folders.remove(&self.0);
+        }
+    }
+}
 fn register(input: Registration) -> Result<RunnerView> {
+    let _one_at_a_time = SETUP.lock().map_err(err)?;
     let repo = input.repo.trim().to_owned();
     let name = input.name.trim().to_owned();
     let dir = location(&repo, &name)?;
@@ -781,6 +809,7 @@ fn register(input: Registration) -> Result<RunnerView> {
         return Err("GitHub did not provide a checksum".into());
     }
     fs::create_dir_all(dir.parent().unwrap()).map_err(err)?;
+    let _setting_up = SettingUp::begin(&dir)?;
     fs::create_dir(&dir).map_err(err)?;
     platform::restrict(&dir, 0o700)?;
     let mut runner = Runner {
@@ -981,6 +1010,9 @@ fn default_labels() -> [&'static str; 3] {
 }
 fn change(id: &str, action: &str) -> Result<()> {
     let dir = parse_id(id)?;
+    if is_setting_up(&dir) {
+        return Err("This runner is still being set up".into());
+    }
     let mut runner = load(&dir)?;
     match action {
         "start" => start(&dir, &mut runner),
@@ -1060,7 +1092,9 @@ async fn snapshot() -> Result<Snapshot> {
 }
 #[tauri::command]
 async fn register_runner(input: Registration) -> Result<RunnerView> {
-    background(move || register(input)).await
+    tauri::async_runtime::spawn_blocking(move || register(input))
+        .await
+        .map_err(err)?
 }
 #[tauri::command]
 async fn list_repositories() -> Result<Vec<String>> {
@@ -1302,6 +1336,17 @@ mod tests {
         assert_eq!(results(&runner), ["Succeeded", "Failed"]);
         assert_eq!(runner.counts.values().map(|c| c.jobs).sum::<u64>(), 2);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folders_are_left_alone_only_while_set_up() {
+        let dir = Path::new("/runners/Octo/web/web-01");
+        let guard = SettingUp::begin(dir).unwrap();
+        // Folder names keep the case they were first created with.
+        assert!(is_setting_up(Path::new("/runners/octo/web/web-01")));
+        assert!(!is_setting_up(Path::new("/runners/octo/web/web-02")));
+        drop(guard);
+        assert!(!is_setting_up(dir));
     }
 
     #[test]

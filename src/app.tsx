@@ -6,6 +6,7 @@ import {
   labelsOf,
   message,
   sameLabel,
+  splitLabels,
   stateOf,
   type Batch,
   type Platform,
@@ -13,14 +14,16 @@ import {
   type Runner,
   type Snapshot,
 } from "./api";
-import { NewRunner } from "./new-runner";
+import { useInstalls } from "./installs";
+import { duplicateName, NewRunner, type Prefill } from "./new-runner";
 import { RunnerPage } from "./runner-page";
 import { Settings } from "./settings";
+import { SetupPage } from "./setup-page";
 import { SignIn } from "./sign-in";
 import { useTheme } from "./theme";
-import { Banner, Button, Dialog, RunnerRow, TextField } from "./ui";
+import { Banner, Button, Dialog, PendingRow, RunnerRow, TextField } from "./ui";
 
-type Screen = "runner" | "new" | "settings" | "sign-in";
+type Screen = "runner" | "new" | "setup" | "settings" | "sign-in";
 /** `offline` means GitHub couldn't be reached, which says nothing about being signed in. */
 type Auth =
   | { state: "checking" }
@@ -107,7 +110,11 @@ export function App() {
   const [auth, setAuth] = useState<Auth>({ state: "checking" });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<{ id: string; action: string }>();
-  const [batch, setBatch] = useState<Batch>();
+  // The form keeps what was typed until it is opened afresh, so it has a number.
+  const [form, setForm] = useState<{ key: number; prefill?: Prefill }>({
+    key: 0,
+  });
+  const [setupId, setSetupId] = useState(0);
   const [ask, setAsk] = useState<Ask>();
   const [typed, setTyped] = useState("");
   const [filter, setFilter] = useState("");
@@ -120,7 +127,6 @@ export function App() {
   const runners = snapshot?.runners ?? [];
   const runner = runners.find((r) => r.id === selected);
   const signedIn = auth.state === "in";
-  const registering = busy?.action === "register";
 
   const refresh = async () => {
     const result = await invoke<Snapshot>("snapshot");
@@ -275,59 +281,65 @@ export function App() {
     setTyped("");
     setAsk({ kind: "remove", id: r.id });
   };
-  /** Sets up one runner, or finishes one that was registered before an earlier try failed. */
-  const setUp = async (
-    { repo, labels, service }: Batch,
-    name: string,
-    more: boolean,
-    again: boolean,
-  ) => {
-    if (again) {
-      const { runners } = await invoke<Snapshot>("snapshot");
-      const found = runners.find(
-        (r) => r.registered && sameLabel(r.id, `${repo}/${name}`),
-      );
-      if (found) {
-        const act = (action: string) =>
-          invoke("runner_action", { id: found.id, action });
-        if (service && !found.service) await act("service");
-        if (service && !found.running) await act("start");
-        return;
-      }
-    }
-    await invoke("register_runner", {
-      input: { repo, name, labels, service, more_copies: more },
+  const openForm = (prefill?: Prefill) => {
+    setError("");
+    setForm((old) => ({ key: old.key + 1, prefill }));
+    if (auth.state === "out") signIn("new");
+    else setScreen("new");
+  };
+  const openSetup = (id: number) => {
+    setSetupId(id);
+    setScreen("setup");
+  };
+  const installs = useInstalls(refresh, ({ id, repo, names }) => {
+    if (screen !== "setup" || setupId !== id) return;
+    open(`${repo}/${names[0]}`);
+  });
+  const { batches } = installs;
+  // Runners being set up have a row of their own until they are ready.
+  const pending = batches.flatMap((batch) =>
+    batch.names.slice(batch.done).map((name, i) => ({
+      id: `${batch.repo}/${name}`,
+      repo: batch.repo,
+      name,
+      batch,
+      next: !i,
+      state: batch.error
+        ? i
+          ? ("held" as const)
+          : ("failed" as const)
+        : !i && batch === batches.find((b) => !b.error)
+          ? ("installing" as const)
+          : ("waiting" as const),
+    })),
+  );
+  const used = [...runners, ...pending];
+  const duplicate = (r: Runner) =>
+    openForm({
+      title: `Duplicate ${r.name}`,
+      hint: "Filled in with its repository, labels and start setting. Change anything before you register.",
+      repo: r.repo,
+      name: duplicateName(r, used),
+      count: 1,
+      labels: labelsOf(r),
+      service: r.service,
+    });
+  const editSetup = (batch: Batch) => {
+    installs.drop(batch.id);
+    openForm({
+      title: "New runner",
+      hint: `Filled in with the settings for ${batch.names[batch.done]}.`,
+      repo: batch.repo,
+      name: batch.names[batch.done],
+      count: batch.names.length - batch.done,
+      labels: splitLabels(batch.labels),
+      service: batch.service,
     });
   };
-  const finish = ({ repo, names }: Batch, ready: number) => {
-    setBatch(undefined);
-    if (ready) setSelected(`${repo}/${names[0]}`);
-    setScreen((now) => (now === "new" ? "runner" : now));
-  };
-  const register = async (plan: Batch) => {
-    if (busy) return;
-    const { names } = plan;
-    let { done } = plan;
-    setError("");
-    setBusy({ id: "", action: "register" });
-    try {
-      for (; done < names.length; done++) {
-        setBatch({ ...plan, done, error: undefined });
-        const again = !!plan.error && done === plan.done;
-        await setUp(plan, names[done], done + 1 < names.length, again);
-        await refresh().catch(() => {});
-      }
-      finish(plan, done);
-    } catch (e) {
-      await refresh().catch(() => {});
-      // One runner has nothing to carry on with, so its form is simply open again.
-      if (names.length === 1) {
-        setBatch(undefined);
-        setError(message(e));
-      } else setBatch({ ...plan, done, error: message(e) });
-    } finally {
-      setBusy(undefined);
-    }
+  const stopSetup = (batch: Batch) => {
+    installs.drop(batch.id);
+    if (batch.done) open(`${batch.repo}/${batch.names[0]}`);
+    else setScreen("runner");
   };
   const signOut = async () => {
     try {
@@ -360,10 +372,19 @@ export function App() {
       />
     );
 
-  const shown = runners.filter((r) =>
-    `${r.repo}/${r.name}`.toLowerCase().includes(filter.trim().toLowerCase()),
+  const matches = (r: { repo: string; name: string }) =>
+    `${r.repo}/${r.name}`.toLowerCase().includes(filter.trim().toLowerCase());
+  const shown = runners.filter(
+    (r) => matches(r) && !pending.some((p) => sameLabel(p.id, r.id)),
   );
-  const repos = [...new Set(shown.map((r) => r.repo))];
+  const shownPending = pending.filter(matches);
+  const repos = [
+    ...new Map(
+      [...shown, ...shownPending].map((r) => [r.repo.toLowerCase(), r.repo]),
+    ).values(),
+  ];
+  const setup = batches.find((batch) => batch.id === setupId);
+  const failedSetup = batches.find((batch) => batch.error);
   const others = (except?: string) => [
     ...new Map(
       runners
@@ -379,14 +400,14 @@ export function App() {
   const notice = (
     <>
       {failure}
-      {batch?.error && (
+      {failedSetup && (
         <Banner
           tone="fail"
-          title={`${batch.done} of ${batch.names.length} new runners are ready`}
-          action="Continue"
-          onAction={() => setScreen("new")}
+          title={`${failedSetup.names[failedSetup.done]} couldn’t be set up`}
+          action="Show"
+          onAction={() => openSetup(failedSetup.id)}
         >
-          {batch.names[batch.done]} couldn’t be set up.
+          {failedSetup.error}
         </Banner>
       )}
       {auth.state === "out" && (
@@ -419,7 +440,9 @@ export function App() {
             <div className="small soft">
               {runners.length
                 ? `${runners.filter((r) => r.running).length} of ${runners.length} running`
-                : "No runners yet"}
+                : pending.length
+                  ? "Setting up your first runner"
+                  : "No runners yet"}
             </div>
           </div>
           <Button
@@ -445,7 +468,7 @@ export function App() {
             <div key={repo}>
               <h2 className="code-small soft wrap">{repo}</h2>
               {shown
-                .filter((r) => r.repo === repo)
+                .filter((r) => sameLabel(r.repo, repo))
                 .map((r) => (
                   <RunnerRow
                     key={r.id}
@@ -458,40 +481,57 @@ export function App() {
                     onToggle={() => toggle(r)}
                   />
                 ))}
+              {shownPending
+                .filter((r) => sameLabel(r.repo, repo))
+                .map((r) => (
+                  <PendingRow
+                    key={r.id}
+                    name={r.name}
+                    state={r.state}
+                    selected={
+                      screen === "setup" && r.batch.id === setupId && r.next
+                    }
+                    onSelect={() => openSetup(r.batch.id)}
+                  />
+                ))}
             </div>
           ))}
-          {runners.length > 0 && !shown.length && (
+          {used.length > 0 && !repos.length && (
             <p className="body soft wrap">No runners match “{filter}”.</p>
           )}
         </nav>
         <div className="rail-foot">
-          <Button
-            icon="plus"
-            block
-            onClick={() =>
-              auth.state === "out" ? signIn("new") : setScreen("new")
-            }
-          >
+          <Button icon="plus" block onClick={() => openForm()}>
             New runner
           </Button>
         </div>
       </aside>
-      {/* Stays mounted while it installs, so its form is still there if that fails. */}
-      {(screen === "new" || registering || batch) && (
-        <div className="page-slot" hidden={screen !== "new"}>
+      {(screen === "new" || (screen === "setup" && setup)) && (
+        <div className="page-slot">
           {failure && <div className="page-notice">{failure}</div>}
-          <NewRunner
-            platform={platform}
-            machine={machine}
-            runners={runners}
-            root={snapshot?.root ?? "~/runners"}
-            others={others()}
-            batch={batch}
-            blocked={!!busy && !registering}
-            onRegister={(plan) => void register(plan)}
-            onCancel={() => setScreen("runner")}
-            onStop={(plan) => finish(plan, plan.done)}
-          />
+          {screen === "new" ? (
+            <NewRunner
+              key={form.key}
+              platform={platform}
+              machine={machine}
+              used={used}
+              root={snapshot?.root ?? "~/runners"}
+              others={others()}
+              prefill={form.prefill}
+              onRegister={(batch) => openSetup(installs.add(batch))}
+              onCancel={() => setScreen("runner")}
+            />
+          ) : (
+            setup && (
+              <SetupPage
+                batch={setup}
+                first={setup === batches.find((batch) => !batch.error)}
+                onRetry={() => installs.retry(setup.id)}
+                onEdit={() => editSetup(setup)}
+                onStop={() => stopSetup(setup)}
+              />
+            )
+          )}
         </div>
       )}
       {screen === "settings" && (
@@ -502,6 +542,7 @@ export function App() {
           version={version}
           root={snapshot?.root ?? "~/runners"}
           updates={updates}
+          settingUp={batches.some((batch) => !batch.error)}
           choice={choice}
           onTheme={choose}
           onSignIn={() => signIn("settings")}
@@ -509,7 +550,7 @@ export function App() {
           onClose={() => setScreen("runner")}
         />
       )}
-      {screen === "runner" &&
+      {(screen === "runner" || (screen === "setup" && !setup)) &&
         (runner ? (
           <RunnerPage
             key={runner.id}
@@ -525,6 +566,7 @@ export function App() {
             onToggle={() => toggle(runner)}
             onMode={(service) => setMode(runner, service)}
             onRemove={() => askRemove(runner)}
+            onDuplicate={() => duplicate(runner)}
             onAddLabel={(labels) =>
               change(runner.id, "labels", () =>
                 invoke("add_runner_labels", { id: runner.id, labels }),
@@ -541,7 +583,7 @@ export function App() {
         ) : (
           <main className="page page-runner scroll">
             {notice}
-            {snapshot && (
+            {snapshot && !runners.length && (
               <div className="empty">
                 <h1 className="page-title">No runners yet</h1>
                 <p className="body soft">
@@ -551,9 +593,7 @@ export function App() {
                 <Button
                   variant="primary"
                   icon="plus"
-                  onClick={() =>
-                    auth.state === "out" ? signIn("new") : setScreen("new")
-                  }
+                  onClick={() => openForm()}
                 >
                   New runner
                 </Button>

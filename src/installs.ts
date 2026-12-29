@@ -1,0 +1,93 @@
+import { useRef, useState } from "react";
+import {
+  invoke,
+  message,
+  sameLabel,
+  type Batch,
+  type Registration,
+  type Snapshot,
+} from "./api";
+
+/** Sets up one runner, or finishes one that was registered before an earlier try failed. */
+async function setUp(input: Registration, more: boolean, again: boolean) {
+  const { repo, name, service } = input;
+  if (again) {
+    const { runners } = await invoke<Snapshot>("snapshot");
+    const found = runners.find(
+      (r) => r.registered && sameLabel(r.id, `${repo}/${name}`),
+    );
+    if (found) {
+      const act = (action: string) =>
+        invoke("runner_action", { id: found.id, action });
+      if (service && !found.service) await act("service");
+      if (service && !found.running) await act("start");
+      return;
+    }
+  }
+  await invoke("register_runner", { input: { ...input, more_copies: more } });
+}
+
+/** Works through registered batches in the background, in the order they were added. */
+export function useInstalls(
+  refresh: () => Promise<unknown>,
+  onDone: (batch: Batch) => void,
+) {
+  const [batches, setBatches] = useState<Batch[]>([]);
+  const queue = useRef<Batch[]>([]);
+  const nextId = useRef(1);
+  const working = useRef(false);
+  const retried = useRef(new Set<number>());
+  const done = useRef(onDone);
+  done.current = onDone;
+  const save = (next: Batch[]) => {
+    queue.current = next;
+    setBatches(next);
+  };
+  const update = (id: number, change: Partial<Batch>) =>
+    save(queue.current.map((b) => (b.id === id ? { ...b, ...change } : b)));
+  const drop = (id: number) => save(queue.current.filter((b) => b.id !== id));
+  const waiting = () => queue.current.filter((b) => !b.error);
+  const work = async () => {
+    if (working.current) return;
+    working.current = true;
+    for (let batch = waiting()[0]; batch; batch = waiting()[0]) {
+      const { id, repo, labels, service, names } = batch;
+      const name = names[batch.done];
+      const left = waiting().reduce((n, b) => n + b.names.length - b.done, 0);
+      try {
+        await setUp(
+          { repo, name, labels, service },
+          left > 1,
+          retried.current.delete(id),
+        );
+        await refresh().catch(() => {});
+        if (batch.done + 1 < names.length) update(id, { done: batch.done + 1 });
+        else {
+          drop(id);
+          done.current(batch);
+        }
+      } catch (e) {
+        await refresh().catch(() => {});
+        update(id, { error: message(e) });
+      }
+    }
+    working.current = false;
+  };
+  return {
+    batches,
+    /** Returns the batch's id. */
+    add: (batch: Omit<Batch, "id" | "done">) => {
+      const id = nextId.current++;
+      save([...queue.current, { ...batch, id, done: 0 }]);
+      void work();
+      return id;
+    },
+    retry: (id: number) => {
+      retried.current.add(id);
+      update(id, { error: undefined });
+      void work();
+    },
+    drop,
+  };
+}
+export type Installs = ReturnType<typeof useInstalls>;
