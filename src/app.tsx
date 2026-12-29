@@ -350,7 +350,7 @@ export function App() {
     onStart: (r) => void act(r, "start").then(queue.refresh),
     onAddLabels: (r, labels) =>
       void change(r.id, "labels", () =>
-        invoke("add_runner_labels", { id: r.id, labels: labels.join(",") }),
+        invoke("add_runner_labels", { id: r.id,identity:r.identity, labels: labels.join(",") }),
       ).then(queue.refresh),
   };
   const editSetup = (batch: Batch) => {
@@ -439,6 +439,7 @@ export function App() {
   const notice = (
     <>
       {failure}
+      {snapshot?.issues.map((issue) => <Banner key={issue} tone="fail" title="Could not read a runner">{issue}</Banner>)}
       {failedSetup && (
         <Banner
           tone="fail"
@@ -666,12 +667,12 @@ export function App() {
             onDuplicate={() => duplicate(runner)}
             onAddLabel={(labels) =>
               change(runner.id, "labels", () =>
-                invoke("add_runner_labels", { id: runner.id, labels }),
+                invoke("add_runner_labels", { id: runner.id,identity:runner.identity, labels }),
               )
             }
             onRemoveLabel={(label) =>
               void change(runner.id, "labels", () =>
-                invoke("remove_runner_label", { id: runner.id, label }),
+                invoke("remove_runner_label", { id: runner.id,identity:runner.identity, label }),
               )
             }
             onSignIn={() => signIn()}

@@ -51,7 +51,7 @@ export type Runner = {
   recent: Finished[];
   registered: boolean;
 };
-export type Snapshot = { root: string; runners: Runner[] };
+export type Snapshot = { issues: string[]; root: string; runners: Runner[] };
 export type Registration = {
   repo: string;
   name: string;

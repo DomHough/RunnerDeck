@@ -1,0 +1,248 @@
+//! Runner storage, legacy adoption and fault-isolated snapshots.
+use super::*;
+
+pub(super) fn safe_location(dir: &Path) -> Result<()> {
+    check_path(&root()?, dir)
+}
+fn check_path(base: &Path, dir: &Path) -> Result<()> {
+    let relative = dir.strip_prefix(base).map_err(|_| "Invalid runner path")?;
+    if relative.components().count() != 3 {
+        return Err("Invalid runner path".into());
+    }
+    let mut current = base.to_path_buf();
+    for component in std::iter::once(None).chain(relative.components().map(Some)) {
+        if let Some(part) = component {
+            current.push(part);
+        }
+        if fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "Runner path contains a symbolic link: {}",
+                current.display()
+            ));
+        }
+    }
+    Ok(())
+}
+pub(super) fn read_json<T: serde::de::DeserializeOwned>(p: &Path) -> Result<T> {
+    let bytes = fs::read(p).map_err(err)?;
+    // GitHub's runner starts its own configuration files with a byte order mark.
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).map_err(err)
+}
+pub(super) fn write_json<T: Serialize>(p: &Path, value: &T) -> Result<()> {
+    fs::create_dir_all(p.parent().ok_or("Invalid data path")?).map_err(err)?;
+    let temporary = p.with_extension("tmp");
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&temporary)
+        .map_err(err)?;
+    platform::restrict(&temporary, 0o600)?;
+    file.write_all(&serde_json::to_vec_pretty(value).map_err(err)?)
+        .map_err(err)?;
+    file.sync_all().map_err(err)?;
+    fs::rename(temporary, p).map_err(err)
+}
+pub(super) fn save(dir: &Path, runner: &Runner) -> Result<()> {
+    write_json(&dir.join(META), runner)
+}
+pub(super) fn load(dir: &Path) -> Result<Runner> {
+    safe_location(dir)?;
+    read_json(&dir.join(META))
+}
+pub(super) fn view(dir: &Path, mut runner: Runner) -> Result<RunnerView> {
+    let before = runner.clone();
+    if runner.generation.is_empty() {
+        runner.generation = generation();
+    }
+    let identity = identity(dir, &runner)?;
+    count_jobs(dir, &mut runner)?;
+    if before != runner {
+        save(dir, &runner)?;
+    }
+    let service = dir.join(".service").is_file();
+    let running = if service {
+        service_running(dir)
+    } else {
+        foreground_running(dir, &runner)
+    };
+    let jobs = runner.counts.values().map(|c| c.jobs).sum();
+    let history = runner.history.unwrap_or_default();
+    Ok(RunnerView {
+        identity,
+        id: format!("{}/{}", runner.repo, runner.name),
+        repo: runner.repo.clone(),
+        name: runner.name.clone(),
+        labels: runner.labels.clone(),
+        path: dir.to_string_lossy().into_owned(),
+        service,
+        running,
+        jobs,
+        current_started: history.started.filter(|_| running),
+        current_link: history.link.filter(|_| running),
+        current_job: history.current.filter(|_| running),
+        recent: history.recent,
+        registered: dir.join(".runner").is_file(),
+    })
+}
+pub(super) fn parse_id(id: &str) -> Result<PathBuf> {
+    let (repo, name) = id.rsplit_once('/').ok_or("Invalid runner ID")?;
+    location(repo, name)
+}
+pub(super) fn folder_key(dir: &Path) -> String {
+    dir.to_string_lossy().to_lowercase()
+}
+use std::sync::{Arc, LazyLock, TryLockError};
+
+/// Only the table lookup is global. Pollers can keep showing the last completed
+/// view while an installation is waiting on the network or its service manager.
+#[derive(Default)]
+pub(super) struct Entry {
+    pub(super) operation: Mutex<()>,
+    last: Mutex<Option<RunnerView>>,
+}
+static ENTRIES: LazyLock<Mutex<BTreeMap<String, Arc<Entry>>>> = LazyLock::new(Default::default);
+
+pub(super) fn entry(dir: &Path) -> Result<Arc<Entry>> {
+    Ok(ENTRIES
+        .lock()
+        .map_err(err)?
+        .entry(folder_key(dir))
+        .or_default()
+        .clone())
+}
+
+fn directories(path: &Path, issues: &mut Vec<String>) -> Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    for item in fs::read_dir(path).map_err(err)? {
+        match item.and_then(|item| Ok((item.file_type()?, item.path()))) {
+            Ok((kind, path)) if kind.is_dir() => dirs.push(path),
+            Err(e) => issues.push(format!("{}: {e}", path.display())),
+            _ => {}
+        }
+    }
+    Ok(dirs)
+}
+
+struct Store {
+    base: PathBuf,
+}
+impl Store {
+    fn inspect(&self, dir: &Path, repo: &str, name: &str) -> Result<Option<RunnerView>> {
+        check_path(&self.base, dir)?;
+        if is_setting_up(dir) {
+            return Ok(None);
+        }
+        let slot = entry(dir)?;
+        let _guard = match slot.operation.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Ok(slot.last.lock().map_err(err)?.clone()),
+            Err(e) => return Err(err(e)),
+        };
+        let meta = dir.join(META);
+        let runner: Runner = if meta.try_exists().map_err(err)? {
+            read_json(&meta)?
+        } else if dir.join(".runner").try_exists().map_err(err)? {
+            // Adopt only registrations whose GitHub identity matches the directory.
+            Runner {
+                repo: repo.into(),
+                name: name.into(),
+                ..Default::default()
+            }
+        } else {
+            return Ok(None);
+        };
+        if !runner.repo.eq_ignore_ascii_case(repo) || runner.name != name {
+            return Err("Runner metadata does not match this folder".into());
+        }
+        let current = view(dir, runner)?;
+        *slot.last.lock().map_err(err)? = Some(current.clone());
+        Ok(Some(current))
+    }
+
+    fn scan(&self) -> Result<Snapshot> {
+        fs::create_dir_all(&self.base).map_err(err)?;
+        let mut runners = Vec::new();
+        let mut issues = Vec::new();
+        let owners = directories(&self.base, &mut issues)?;
+        for owner in owners {
+            let repos = directories(&owner, &mut issues).unwrap_or_else(|e| {
+                issues.push(format!("{}: {e}", owner.display()));
+                Vec::new()
+            });
+            for repo in repos {
+                let repository = match file_name(&owner)
+                    .and_then(|o| file_name(&repo).map(|r| format!("{o}/{r}")))
+                {
+                    Ok(repo) => repo,
+                    Err(e) => {
+                        issues.push(e);
+                        continue;
+                    }
+                };
+                let dirs = directories(&repo, &mut issues).unwrap_or_else(|e| {
+                    issues.push(format!("{}: {e}", repo.display()));
+                    Vec::new()
+                });
+                for dir in dirs {
+                    match file_name(&dir).and_then(|name| self.inspect(&dir, &repository, name)) {
+                        Ok(Some(runner)) => runners.push(runner),
+                        Ok(None) => {}
+                        Err(error) => issues.push(format!("{}: {error}", dir.display())),
+                    }
+                }
+            }
+        }
+        runners.sort_by_cached_key(|r| r.id.to_lowercase());
+        Ok(Snapshot {
+            root: self.base.to_string_lossy().into_owned(),
+            runners,
+            issues,
+        })
+    }
+}
+fn file_name(path: &Path) -> Result<&str> {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("Invalid folder name: {}", path.display()))
+}
+
+pub(super) fn discover() -> Result<Snapshot> {
+    Store { base: root()? }.scan()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn damaged_and_busy_siblings_do_not_block_healthy_runners() {
+        let store = Store {
+            base: env::temp_dir().join(generation()),
+        };
+        let good = store.base.join("org/repo/one");
+        let bad = store.base.join("org/repo/two");
+        for dir in [&good, &bad] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let meta = good.join(META);
+        fs::write(&meta, r#"{"repo":"org/repo","name":"one"}"#).unwrap();
+        fs::write(bad.join(META), "{").unwrap();
+        let first = store.scan().unwrap();
+        assert_eq!(first.runners.len(), 1);
+        assert_eq!(first.issues.len(), 1);
+        assert_eq!(fs::read_to_string(bad.join(META)).unwrap(), "{");
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&meta)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let slot = entry(&bad).unwrap();
+        let _guard = slot.operation.lock().unwrap();
+        let second = store.scan().unwrap();
+        assert_eq!(second.runners[0].identity, first.runners[0].identity);
+        assert_eq!(fs::metadata(meta).unwrap().modified().unwrap(), old);
+        fs::remove_dir_all(store.base).unwrap();
+    }
+}
