@@ -220,7 +220,7 @@ it("suggests starting the eligible runner in the correct repository", () => {
       machine: ["Linux"],
       runners: [{ ...runner, repo: "other/repo" }, stopped],
       pending: [],
-      busy: false,
+      busy: new Map(),
       onStart,
       onAddLabels: vi.fn(),
     },
@@ -262,3 +262,24 @@ it.each([true, false])(
     );
   },
 );
+it("keeps other controls and their confirmations independent during a slow stop", async () => {
+  runners.push({ ...runner, id: "a/b/two", name: "two", identity: "other:2" });
+  render(<App />);
+  await tick();
+  const stop = deferred();
+  call.mockImplementationOnce(async () => stop.promise);
+  fireEvent.click(screen.getByLabelText("Stop one"));
+  expect(screen.getByLabelText<HTMLButtonElement>("Stop one").disabled).toBe(
+    true,
+  );
+  expect(screen.getByLabelText<HTMLButtonElement>("Stop two").disabled).toBe(
+    false,
+  );
+  warning = { job: "build", started: "now", busy: true };
+  fireEvent.click(screen.getByLabelText("Stop two"));
+  await tick();
+  expect(screen.getByText("Stop a/b/two?")).toBeTruthy();
+  stop.resolve(null);
+  await tick();
+  expect(screen.getByText("Stop a/b/two?")).toBeTruthy();
+});

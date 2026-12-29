@@ -66,12 +66,17 @@ export function App() {
   const afterSignIn = useRef<Screen>("runner");
   const [auth, setAuth] = useState<Auth>({ state: "checking" });
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<{ id: string; action: string }>();
+  const [busy, setBusy] = useState<ReadonlyMap<string, string>>(new Map());
   // The form keeps what was typed until it is opened afresh, so it has a number.
   const [form, setForm] = useState<{ key: number; prefill?: Prefill }>({
     key: 0,
   });
-  const [ask, setAsk] = useState<Ask>();
+  const [prompts, setPrompts] = useState<Ask[]>([]);
+  const ask = prompts[0];
+  const dismiss = () => {
+    setTyped("");
+    setPrompts((queue) => queue.slice(1));
+  };
   const [typed, setTyped] = useState("");
   const [filter, setFilter] = useState("");
   const [platform, setPlatform] = useState<Platform>("macos");
@@ -115,7 +120,7 @@ export function App() {
 
   const signIn = useCallback((then: Screen = "runner") => {
     afterSignIn.current = then;
-    setAsk(undefined);
+    setPrompts([]);
     navigate({ kind: "sign-in" });
   }, []);
   // The first run opens on Connect GitHub. Later runs, or with runners here, start on them.
@@ -131,15 +136,15 @@ export function App() {
       signIn();
   }, [snapshot, auth, signIn]);
 
-  /** Runs one change at a time and reports whether it worked. */
+  /** Runs one change per runner at a time and reports whether it worked. */
   const change = async (
     id: string,
     action: string,
     run: () => Promise<unknown>,
   ) => {
-    if (busy) return false;
+    if (busy.has(id)) return false;
     setError("");
-    setBusy({ id, action });
+    setBusy((old) => new Map(old).set(id, action));
     try {
       await run();
       return true;
@@ -149,7 +154,11 @@ export function App() {
       return false;
     } finally {
       await refresh().catch(() => {});
-      setBusy(undefined);
+      setBusy((old) => {
+        const next = new Map(old);
+        next.delete(id);
+        return next;
+      });
     }
   };
   const act = async (
@@ -161,12 +170,25 @@ export function App() {
     await change(r.id, action, async () => {
       warning = await runAction(r, action, accepted);
     });
-    setAsk(
-      warning
-        ? { kind: "stop", id: r.id, identity: r.identity, action, warning }
-        : undefined,
-    );
-    setTyped("");
+    const risk: Interruption | null = warning;
+    setPrompts((queue) => {
+      const remaining = queue.filter(
+        (prompt) => prompt.identity !== r.identity,
+      );
+      return risk
+        ? [
+            ...remaining,
+            {
+              kind: "stop",
+              id: r.id,
+              identity: r.identity,
+              action,
+              warning: risk,
+            },
+          ]
+        : remaining;
+    });
+    if (ask?.identity === r.identity) setTyped("");
   };
   const open = (id: string) => {
     setSelected(id);
@@ -185,7 +207,7 @@ export function App() {
   const askRemove = (r: Runner) => {
     if (r.registered && auth.state === "out") return signIn();
     setTyped("");
-    setAsk({ identity: r.identity, kind: "remove", id: r.id });
+    setPrompts([{ identity: r.identity, kind: "remove", id: r.id }]);
   };
   const openForm = (prefill?: Prefill) => {
     setError("");
@@ -238,7 +260,7 @@ export function App() {
     runners,
     pending,
     machine,
-    busy: !!busy,
+    busy,
     onStart: (r) => void act(r, "start").then(queue.refresh),
     onAddLabels: (r, labels) =>
       void change(r.id, "labels", () =>
@@ -278,11 +300,15 @@ export function App() {
   const asked =
     ask && runners.find((r) => r.id === ask.id && r.identity === ask.identity);
   useEffect(() => {
-    if (ask && !asked) {
-      setAsk(undefined);
-      setTyped("");
+    if (!prompts.length) return;
+    const valid = prompts.filter((prompt) =>
+      runners.some((r) => r.id === prompt.id && r.identity === prompt.identity),
+    );
+    if (valid.length !== prompts.length) {
+      setPrompts(valid);
+      if (!asked) setTyped("");
     }
-  }, [ask, asked]);
+  }, [prompts, runners, asked]);
 
   if (screen === "sign-in")
     return (
@@ -448,7 +474,7 @@ export function App() {
                       state={stateOf(r)}
                       job={r.current_job}
                       selected={screen === "runner" && r.id === selected}
-                      disabled={!!busy}
+                      disabled={busy.has(r.id)}
                       onSelect={() => open(r.id)}
                       onToggle={() => toggle(r)}
                     />
@@ -558,8 +584,8 @@ export function App() {
               others={others(runner.id)}
               theme={theme}
               signedIn={signedIn}
-              busy={!!busy}
-              action={busy?.id === runner.id ? busy.action : ""}
+              busy={busy.has(runner.id)}
+              action={busy.get(runner.id) ?? ""}
               notice={notice}
               onToggle={() => toggle(runner)}
               onMode={(service) => setMode(runner, service)}
@@ -618,8 +644,8 @@ export function App() {
                   ? "Stop anyway"
                   : "Restart anyway"
             }
-            busy={!!busy}
-            onCancel={() => setAsk(undefined)}
+            busy={busy.has(asked.id)}
+            onCancel={dismiss}
             onConfirm={() => void act(asked, ask.action, ask.warning)}
           >
             {ask.warning.job ? (
@@ -641,9 +667,9 @@ export function App() {
           <Dialog
             title={`Remove ${asked.id}?`}
             confirm="Remove runner"
-            busy={!!busy}
+            busy={busy.has(asked.id)}
             disabled={typed !== asked.name}
-            onCancel={() => setAsk(undefined)}
+            onCancel={dismiss}
             onConfirm={() => void act(asked, "destroy")}
           >
             <div className="stack gap-5">
@@ -655,7 +681,7 @@ export function App() {
                 label={`Type ${asked.name} to confirm`}
                 mono
                 value={typed}
-                disabled={!!busy}
+                disabled={busy.has(asked.id)}
                 onChange={setTyped}
               />
             </div>

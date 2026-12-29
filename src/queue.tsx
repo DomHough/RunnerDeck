@@ -92,7 +92,7 @@ type Entry = {
   job: Waiting;
   say: string;
   stuck: boolean;
-  fix?: Fix;
+  fix?: Fix & { id: string };
   /** The one busy runner this waits for, when no other could take it. */
   only?: Runner;
 };
@@ -108,7 +108,7 @@ export type QueueContext = {
   runners: Runner[];
   pending: Pending[];
   machine: string[];
-  busy: boolean;
+  busy: ReadonlyMap<string, string>;
   onStart: (runner: Runner) => void;
   onAddLabels: (runner: Runner, labels: string[]) => void;
 };
@@ -168,7 +168,11 @@ function sort(
         able.length === 1
           ? `${first.name} is stopped`
           : `${able.length} runners could take it, but they’re stopped`,
-      fix: { label: `Start ${first.name}`, run: () => onStart(first) },
+      fix: {
+        id: first.id,
+        label: `Start ${first.name}`,
+        run: () => onStart(first),
+      },
     };
   // The runner that is closest to having every label, and running if two are as close.
   const near = here
@@ -193,6 +197,7 @@ function sort(
       ? `No runner has every label. ${runner.name} lacks the ${labels}`
       : `No runner has the ${labels}`,
     fix: {
+      id: runner.id,
       label: `Add to ${runner.name}`,
       run: () => onAddLabels(runner, missing),
     },
@@ -277,7 +282,7 @@ export function QueueRow({
   onOpen,
 }: {
   entry: Entry;
-  busy: boolean;
+  busy: ReadonlyMap<string, string>;
   now: number;
   onOpen: (url: string) => void;
 }) {
@@ -296,7 +301,7 @@ export function QueueRow({
       from={join(job.link.workflow, job.link.branch, job.repo)}
       say={say}
       fix={fix}
-      fixDisabled={busy}
+      fixDisabled={fix && busy.has(fix.id)}
       time={took(job.since, now)}
       url={job.link.url}
       onOpen={onOpen}
