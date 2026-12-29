@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.0](https://github.com/DomHough/RunnerDeck/compare/v1.0.1...v1.1.0) (2026-12-29)
+
+
+### Features
+
+* manage runner storage and clean workspaces at job completion ([#15](https://github.com/DomHough/RunnerDeck/issues/15)) ([733e90a](https://github.com/DomHough/RunnerDeck/commit/733e90aabda51ad8a2914e8521e735bf216eac14))
+* show runs that their workflow holds back in the queue ([#17](https://github.com/DomHough/RunnerDeck/issues/17)) ([082b1ba](https://github.com/DomHough/RunnerDeck/commit/082b1ba196822f7831a87b7c91f5e8e88cb9c240))
+
 ## [1.0.1](https://github.com/DomHough/RunnerDeck/compare/v1.0.0...v1.0.1) (2026-12-29)
 
 
