@@ -130,6 +130,29 @@ On GitHub, open **Actions → RunnerDeck demo → Run workflow**. Select the def
 
 Runner folders live under `~/runners/owner/repo/runner-name` on macOS and Linux, or `%USERPROFILE%\runners\owner\repo\runner-name` on Windows. RunnerDeck can discover existing standard runners in this layout when their registered repository and name match. Stop externally launched foreground runners before adopting them.
 
+## Runner storage
+
+Open **Storage** on the selected runner’s page to measure local files. Sizes are logical bytes, so hard links, sparse files and compression can affect how much disk space you recover. The breakdown groups common build and dependency directories, remaining workspace files, tools and actions, local logs, and other installation files. It excludes caches and logs outside the runner installation. When the volume reports less than 10 GiB free, the storage panel warns you.
+
+**Clean workspace** asks for confirmation before permanently removing the entire `_work/<repository>` directory, including checkouts, ignored files and local edits. Registration, runner binaries, logs, tool caches and downloaded actions stay in place. Only standard `_work` installations are supported.
+
+Choose a default under **Settings → Default workspace cleanup**. Each runner can inherit it or save a separate policy under **Storage**. Overrides follow the GitHub registration ID. Re-registering a runner gives it the default policy.
+
+- **Keep files** is the initial default.
+- **After each job** clears the workspace in the completion hook. Without a hook it waits until the runner stops and the completed job count exceeds the count at the last cleanup. Existing completed jobs count on first use.
+- **After inactivity** waits for the specified hours since the latest workspace or worker log modification.
+- **Workspace over** clears the workspace when its logical size exceeds the specified GiB threshold.
+
+### Always-on services
+
+In **Storage**, choose **After each job** or **Workspace over**, save the policy and select **Enable hook**. Restart the runner once after its current job finishes. The hook takes effect on the next listener start. Changing the policy thereafter needs no restart. **Disable hook** removes the setting and leaves an inactive script for any listener still using the old path. Restart to unload it.
+
+RunnerDeck adds `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` to the runner’s `.env` and preserves other entries. An existing third-party completion hook must be resolved separately. The script invokes the RunnerDeck executable directly, so keep it at the same path and run the service as the user who configured it. The desktop window can stay closed. Reconfigure the hook after moving the executable or re-registering the runner.
+
+GitHub [runs the completion script synchronously](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/run-scripts) after workflow steps and before finishing the job. RunnerDeck verifies the calling worker and registration, moves the repository workspace aside, and waits for deletion to finish before returning. Cleanup time counts toward the job. A failed helper prints a warning and returns without changing the workflow result. Forced cancellation or a filesystem error can leave a detached `.runnerdeck-clean-*` directory. Inspect it while stopped. If the worker never reaches the hook, no cleanup occurs on that run.
+
+The desktop scheduler checks roughly once a minute while open. It skips hook-managed job and size policies, including before the first restart. Inactivity cleanup always waits for a stopped runner. Manual and scheduled cleanup require a stopped local runner and fresh GitHub confirmation that it is offline with no active job. Sign in for verification. RunnerDeck never stops a runner for cleanup.
+
 ## Troubleshooting
 
 - **Repository missing?** Check that you signed in to the right GitHub account, have admin access and can use the OAuth app in that organization.

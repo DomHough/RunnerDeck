@@ -1,0 +1,103 @@
+.rd-dialog.storage {
+  width: 540px;
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.storage .missing {
+  color: var(--warn);
+}
+.storage dl {
+  margin: 0;
+}
+.storage .storage-policy {
+  border-block: 1px solid var(--line);
+  padding: 16px 0;
+  margin: 18px 0;
+}
+.storage,
+.storage-policy {
+  font-size: 13px;
+  line-height: 1.5;
+}
+.storage-total,
+.storage dl div,
+.storage-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.storage-total {
+  margin: 14px 0 10px;
+  font-size: 19px;
+}
+.storage-bar {
+  display: flex;
+  height: 9px;
+  border-radius: 4px;
+  overflow: hidden;
+}
+.storage .builds {
+  background: #548ed4;
+}
+.storage .checkout {
+  background: #8ac9dc;
+}
+.storage .tools {
+  background: #c39df7;
+}
+.storage .logs {
+  background: #efb775;
+}
+.storage .other {
+  background: #74879e;
+}
+.storage dt i {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 8px;
+  border-radius: 2px;
+}
+.storage dd {
+  font-variant-numeric: tabular-nums;
+}
+.storage dl div {
+  padding: 2px 0;
+}
+
+.storage-policy p,
+.storage p {
+  margin: 7px 0 12px;
+}
+.storage-controls {
+  flex-wrap: wrap;
+}
+.storage-controls select,
+.storage-controls input {
+  background: var(--field);
+  color: var(--ink);
+  font: inherit;
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-md);
+  padding: 7px;
+}
+.storage-controls select {
+  min-width: 0;
+  flex: 1;
+}
+.storage-controls input {
+  width: 74px;
+}
+.storage-controls label {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.completion-hook {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 8px;
+  margin-bottom: 16px;
+}

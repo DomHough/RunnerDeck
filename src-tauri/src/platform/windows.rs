@@ -7,6 +7,9 @@ pub fn service_running(dir: &Path) -> bool {
     windows_service_state(&label) == Some(SERVICE_RUNNING)
 }
 use windows_sys::Win32::System::Services::*;
+pub(super) fn service_is_stopped(label: &str) -> bool {
+    windows_service_state(label) == Some(SERVICE_STOPPED)
+}
 fn windows_service_state(label: &str) -> Option<u32> {
     use std::ptr::null;
     let name: Vec<u16> = label.encode_utf16().chain([0]).collect();

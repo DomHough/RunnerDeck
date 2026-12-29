@@ -283,3 +283,58 @@ it("keeps other controls and their confirmations independent during a slow stop"
   await tick();
   expect(screen.getByText("Stop a/b/two?")).toBeTruthy();
 });
+
+it("configures completion cleanup while online but limits manual cleanup to stopped runners", async () => {
+  const base = call.getMockImplementation()!;
+  call.mockImplementation(async (command, args) => {
+    if (command === "runner_storage")
+      return {
+        available: 1024,
+        builds: 2 ** 30,
+        checkout: 0,
+        tools: 0,
+        logs: 0,
+        other: 0,
+      };
+    if (command === "storage_policy") return ["retain", null];
+    if (command === "completion_hook")
+      return !!(args as { enabled: boolean }).enabled;
+    return base(command, args);
+  });
+  render(<App />);
+  await tick();
+  fireEvent.click(screen.getByText("Storage"));
+  await tick();
+  expect(screen.getByText("1.0 GiB total")).toBeTruthy();
+  expect(screen.getByText(/Low disk space/)).toBeTruthy();
+  expect(screen.getByText("Clean workspace").closest("button")?.disabled).toBe(
+    true,
+  );
+  fireEvent.change(screen.getByLabelText("Cleanup policy"), {
+    target: { value: "after_jobs" },
+  });
+  fireEvent.click(screen.getByText("Save policy"));
+  await tick();
+  const target = { id: runner.id, expected: runner.identity };
+  expect(call).toHaveBeenCalledWith("save_storage_policy", {
+    ...target,
+    value: "after_jobs",
+  });
+  fireEvent.click(screen.getByText("Enable hook"));
+  await tick();
+  expect(call).toHaveBeenCalledWith("completion_hook", {
+    ...target,
+    enabled: true,
+  });
+  expect(screen.getByText("Disable hook")).toBeTruthy();
+  runners = [{ ...runner, running: false }];
+  await tick(2000);
+  fireEvent.click(screen.getByText("Clean workspace"));
+  expect(call.mock.calls.some(([c]) => c === "clean_workspace")).toBe(false);
+  fireEvent.click(screen.getByText("Permanently delete workspace"));
+  await tick();
+  expect(call).toHaveBeenCalledWith("clean_workspace", target);
+  runners = [{ ...runner, identity: "other:42" }];
+  await tick(2000);
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
