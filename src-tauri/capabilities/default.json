@@ -2,5 +2,5 @@
   "identifier": "default",
   "description": "RunnerDeck window",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:window:allow-set-theme"]
 }

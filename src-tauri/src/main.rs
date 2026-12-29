@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod github;
+mod jobs;
 mod platform;
 mod updates;
+mod workflows;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,6 +43,8 @@ struct Runner {
     pid: Option<u32>,
     #[serde(default)]
     counts: BTreeMap<String, LogCount>,
+    #[serde(default)]
+    history: Option<jobs::History>,
 }
 #[derive(Serialize)]
 struct RunnerView {
@@ -52,6 +56,8 @@ struct RunnerView {
     service: bool,
     running: bool,
     jobs: u64,
+    current_job: Option<String>,
+    recent: Vec<jobs::Finished>,
     registered: bool,
 }
 #[derive(Deserialize)]
@@ -139,7 +145,9 @@ fn safe_location(dir: &Path) -> Result<()> {
     Ok(())
 }
 fn read_json<T: serde::de::DeserializeOwned>(p: &Path) -> Result<T> {
-    serde_json::from_slice(&fs::read(p).map_err(err)?).map_err(err)
+    let bytes = fs::read(p).map_err(err)?;
+    // GitHub's runner starts its own configuration files with a byte order mark.
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).map_err(err)
 }
 fn write_json<T: Serialize>(p: &Path, value: &T) -> Result<()> {
     fs::create_dir_all(p.parent().ok_or("Invalid data path")?).map_err(err)?;
@@ -282,7 +290,58 @@ fn remember_service(dir: &Path) -> Result<()> {
     }
     Ok(())
 }
+fn diagnostics(key: &str) -> bool {
+    key.starts_with("diag/")
+}
+/// Job events are read from one kind of log per platform, so none is counted twice.
+fn job_events(key: &str, text: &str) -> Vec<(String, jobs::Event)> {
+    if cfg!(any(windows, target_os = "linux")) != diagnostics(key) {
+        return Vec::new();
+    }
+    text.lines()
+        .filter_map(|line| jobs::parse(line, diagnostics(key)))
+        .collect()
+}
+/// Results already counted before RunnerDeck kept them, from what is left of the logs.
+fn past_events(dir: &Path, runner: &Runner) -> Vec<(String, jobs::Event)> {
+    const TAIL: u64 = 4 * 1024 * 1024;
+    let mut events = Vec::new();
+    for (key, path) in log_paths(dir) {
+        let Some(count) = runner.counts.get(&key).filter(|count| count.offset > 0) else {
+            continue;
+        };
+        let Ok(mut file) = fs::File::open(path) else {
+            continue;
+        };
+        if !file
+            .metadata()
+            .is_ok_and(|m| platform::file_identity(&m) == count.inode && m.len() >= count.offset)
+        {
+            continue;
+        }
+        let start = count.offset.saturating_sub(TAIL);
+        let mut bytes = Vec::new();
+        if file.seek(SeekFrom::Start(start)).is_err()
+            || file
+                .take(count.offset - start)
+                .read_to_end(&mut bytes)
+                .is_err()
+        {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        if let Some(end) = text.rfind('\n') {
+            events.extend(job_events(&key, &text[..end]));
+        }
+    }
+    events
+}
 fn count_jobs(dir: &Path, runner: &mut Runner) -> Result<()> {
+    let mut events = if runner.history.is_none() {
+        past_events(dir, runner)
+    } else {
+        Vec::new()
+    };
     for (key, path) in log_paths(dir) {
         let Ok(mut file) = fs::File::open(path) else {
             continue;
@@ -302,24 +361,22 @@ fn count_jobs(dir: &Path, runner: &mut Runner) -> Result<()> {
         count.offset += bytes.len() as u64;
         count.pending.push_str(&String::from_utf8_lossy(&bytes));
         if let Some(end) = count.pending.rfind('\n') {
-            count.jobs += count.pending[..end]
-                .lines()
-                .filter(|line| {
-                    if cfg!(any(windows, target_os = "linux")) {
-                        key.starts_with("diag/")
-                            && line.contains("finish job request for job ")
-                            && line.contains(" with result: ")
-                    } else {
-                        line.contains(": Job ") && line.contains(" completed with result: ")
-                    }
-                })
+            let found = job_events(&key, &count.pending[..end]);
+            count.jobs += found
+                .iter()
+                .filter(|(_, event)| matches!(event, jobs::Event::Finished { .. }))
                 .count() as u64;
+            events.extend(found);
             count.pending = count.pending[end + 1..].to_owned();
         }
         if count.pending.len() > 65536 {
             count.pending.clear();
         }
     }
+    runner
+        .history
+        .get_or_insert_with(Default::default)
+        .apply(events);
     Ok(())
 }
 fn save(dir: &Path, runner: &Runner) -> Result<()> {
@@ -333,6 +390,13 @@ fn view(dir: &Path, mut runner: Runner) -> Result<RunnerView> {
     count_jobs(dir, &mut runner)?;
     save(dir, &runner)?;
     let service = dir.join(".service").is_file();
+    let running = if service {
+        service_running(dir)
+    } else {
+        foreground_running(dir, &runner)
+    };
+    let jobs = runner.counts.values().map(|c| c.jobs).sum();
+    let history = runner.history.unwrap_or_default();
     Ok(RunnerView {
         id: format!("{}/{}", runner.repo, runner.name),
         repo: runner.repo.clone(),
@@ -340,12 +404,10 @@ fn view(dir: &Path, mut runner: Runner) -> Result<RunnerView> {
         labels: runner.labels.clone(),
         path: dir.to_string_lossy().into_owned(),
         service,
-        running: if service {
-            service_running(dir)
-        } else {
-            foreground_running(dir, &runner)
-        },
-        jobs: runner.counts.values().map(|c| c.jobs).sum(),
+        running,
+        jobs,
+        current_job: history.current.filter(|_| running),
+        recent: history.recent,
         registered: dir.join(".runner").is_file(),
     })
 }
@@ -394,6 +456,7 @@ fn discover() -> Result<Snapshot> {
                                     labels: String::new(),
                                     pid: None,
                                     counts: BTreeMap::new(),
+                                    history: None,
                                 },
                             )?;
                         }
@@ -461,6 +524,9 @@ fn stop(dir: &Path, runner: &mut Runner) -> Result<()> {
         }
     }
     runner.pid = None;
+    if let Some(history) = &mut runner.history {
+        history.current = None;
+    }
     save(dir, runner)
 }
 fn configure_runner(dir: &Path, runner: &Runner, service: bool) -> Result<()> {
@@ -692,6 +758,7 @@ fn register(input: Registration) -> Result<RunnerView> {
         labels: input.labels.trim().to_owned(),
         pid: None,
         counts: BTreeMap::new(),
+        history: None,
     };
     let result = (|| {
         download_archive(&url, &checksum, &dir)?;
@@ -723,11 +790,25 @@ fn add_runner_labels_impl(id: &str, labels: &str) -> Result<()> {
     }
     let dir = parse_id(id)?;
     let mut runner = load(&dir)?;
+    let runner_id = registration_id(&dir, &runner)?;
+    let response = github::add_labels(&runner.repo, runner_id, &names)?;
+    runner.labels = custom_labels(&response)?;
+    save(&dir, &runner)
+}
+fn remove_runner_label_impl(id: &str, label: &str) -> Result<()> {
+    let dir = parse_id(id)?;
+    let mut runner = load(&dir)?;
+    let runner_id = registration_id(&dir, &runner)?;
+    let response = github::remove_label(&runner.repo, runner_id, label)?;
+    runner.labels = custom_labels(&response)?;
+    save(&dir, &runner)
+}
+/// The installed runner's configuration identifies its GitHub registration, including adopted runners.
+fn registration_id(dir: &Path, runner: &Runner) -> Result<u64> {
     repo_parts(&runner.repo)?;
     if !dir.join(".runner").is_file() {
         return Err("Runner is not registered".into());
     }
-    // The installed runner's configuration identifies its GitHub registration, including adopted runners.
     let config: Value = read_json(&dir.join(".runner"))?;
     let runner_id = config["agentId"]
         .as_u64()
@@ -743,16 +824,51 @@ fn add_runner_labels_impl(id: &str, labels: &str) -> Result<()> {
     {
         return Err("Local runner configuration does not match its registration".into());
     }
-    let response = github::add_labels(&runner.repo, runner_id, &names)?;
-    runner.labels = response["labels"]
+    Ok(runner_id)
+}
+fn custom_labels(response: &Value) -> Result<String> {
+    Ok(response["labels"]
         .as_array()
         .ok_or("Invalid GitHub runner labels response")?
         .iter()
         .filter(|label| label["type"] == "custom")
         .filter_map(|label| label["name"].as_str())
         .collect::<Vec<_>>()
-        .join(", ");
+        .join(", "))
+}
+/// Picks up labels changed on GitHub. The request runs outside the lock, so it never holds up the runner list.
+fn sync_runner_labels(id: &str) -> Result<()> {
+    let dir = parse_id(id)?;
+    let before = load(&dir)?;
+    let runner_id = registration_id(&dir, &before)?;
+    let labels = custom_labels(&github::api(
+        Method::GET,
+        &format!("repos/{}/actions/runners/{runner_id}", before.repo),
+    )?)?;
+    let _guard = LOCK.lock().map_err(err)?;
+    let mut runner = load(&dir)?;
+    if runner.labels != before.labels || runner.labels == labels {
+        return Ok(());
+    }
+    runner.labels = labels;
     save(&dir, &runner)
+}
+/// The labels GitHub's runner gives itself on this machine when it registers.
+fn default_labels() -> [&'static str; 3] {
+    [
+        "self-hosted",
+        match env::consts::OS {
+            "macos" => "macOS",
+            "windows" => "Windows",
+            _ => "Linux",
+        },
+        match env::consts::ARCH {
+            "aarch64" => "ARM64",
+            "arm" => "ARM",
+            "x86" => "X86",
+            _ => "X64",
+        },
+    ]
 }
 fn change(id: &str, action: &str) -> Result<()> {
     let dir = parse_id(id)?;
@@ -848,6 +964,26 @@ async fn add_runner_labels(id: String, labels: String) -> Result<()> {
     background(move || add_runner_labels_impl(&id, &labels)).await
 }
 #[tauri::command]
+async fn remove_runner_label(id: String, label: String) -> Result<()> {
+    background(move || remove_runner_label_impl(&id, &label)).await
+}
+#[tauri::command]
+async fn sync_labels(id: String) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || sync_runner_labels(&id))
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+async fn workflow_requirements(repo: String) -> Result<Vec<workflows::Requirement>> {
+    tauri::async_runtime::spawn_blocking(move || workflows::requirements(&repo))
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+fn machine_labels() -> [&'static str; 3] {
+    default_labels()
+}
+#[tauri::command]
 async fn runner_action(id: String, action: String) -> Result<()> {
     background(move || change(&id, &action)).await
 }
@@ -934,6 +1070,10 @@ fn main() {
             register_runner,
             list_repositories,
             add_runner_labels,
+            remove_runner_label,
+            sync_labels,
+            workflow_requirements,
+            machine_labels,
             runner_action,
             logs,
             auth_status,
@@ -982,6 +1122,7 @@ mod tests {
             labels: String::new(),
             pid: None,
             counts: BTreeMap::new(),
+            history: None,
         };
         count_jobs(&dir, &mut runner).unwrap();
         assert_eq!(runner.counts.values().map(|c| c.jobs).sum::<u64>(), 0);
@@ -999,7 +1140,26 @@ mod tests {
         count_jobs(&dir, &mut runner).unwrap();
         count_jobs(&dir, &mut runner).unwrap();
         assert_eq!(runner.counts.values().map(|c| c.jobs).sum::<u64>(), 2);
+        let results = |runner: &Runner| -> Vec<String> {
+            let recent = &runner.history.as_ref().unwrap().recent;
+            recent.iter().map(|job| job.result.clone()).collect()
+        };
+        assert_eq!(results(&runner), ["Succeeded", "Failed"]);
+        // Runners counted by an earlier version recover their results without counting again.
+        runner.history = None;
+        count_jobs(&dir, &mut runner).unwrap();
+        assert_eq!(results(&runner), ["Succeeded", "Failed"]);
+        assert_eq!(runner.counts.values().map(|c| c.jobs).sum::<u64>(), 2);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reads_the_runners_own_configuration() {
+        let path = env::temp_dir().join(format!("runnerdeck-config-{}", std::process::id()));
+        fs::write(&path, b"\xef\xbb\xbf{\"agentId\": 7}").unwrap();
+        let config: Value = read_json(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(config["agentId"], 7);
     }
 
     #[test]
@@ -1042,6 +1202,10 @@ mod tests {
                 || !foreground_running(&dir, &runner)
             {
                 return Err("Adding labels did not preserve the runner and its labels".into());
+            }
+            remove_runner_label_impl(&id, "runnerdeck-smoke-added")?;
+            if load(&dir)?.labels != "runnerdeck-smoke" {
+                return Err("Removing a label did not keep the others".into());
             }
             change(&id, "service")?;
             thread::sleep(Duration::from_secs(3));

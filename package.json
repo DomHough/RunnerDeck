@@ -9,9 +9,11 @@
     "tauri": "tauri"
   },
   "dependencies": {
+    "@fontsource-variable/spline-sans": "^6.0.1",
+    "@fontsource-variable/spline-sans-mono": "^6.0.1",
     "@tauri-apps/api": "^2",
-    "@xterm/xterm": "^5.5.0",
     "@xterm/addon-fit": "^0.10.0",
+    "@xterm/xterm": "^5.5.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },

@@ -1,0 +1,120 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export type Finished = { at: string; name: string; result: string };
+export type Runner = {
+  id: string;
+  repo: string;
+  name: string;
+  labels: string;
+  path: string;
+  service: boolean;
+  running: boolean;
+  jobs: number;
+  current_job: string | null;
+  recent: Finished[];
+  registered: boolean;
+};
+export type Snapshot = { root: string; runners: Runner[] };
+export type Registration = {
+  repo: string;
+  name: string;
+  labels: string;
+  service: boolean;
+};
+export type Release = {
+  version: string;
+  url: string;
+  prerelease: boolean;
+  newer: boolean;
+  installable: boolean;
+};
+export type DevicePrompt = {
+  user_code: string;
+  verification_uri: string;
+  expires_in: number;
+  interval: number;
+};
+export type DevicePoll =
+  | { status: "pending"; interval: number }
+  | { status: "connected"; login: string; persistent: boolean }
+  | { status: "expired" };
+export type LogChunk = { source: string; offset: number; data: string };
+/** One set of labels a workflow file asks for. `known` is false when it is only decided at run time. */
+export type Requirement = {
+  file: string;
+  jobs: string[];
+  labels: string[];
+  known: boolean;
+};
+export type Platform = "macos" | "windows" | "linux";
+export type RunnerState = "idle" | "working" | "stopped" | "unregistered";
+
+export const message = (error: unknown) =>
+  typeof error === "string"
+    ? error
+    : error instanceof Error
+      ? error.message
+      : String(error);
+
+export const stateOf = (runner: Runner): RunnerState =>
+  !runner.registered
+    ? "unregistered"
+    : !runner.running
+      ? "stopped"
+      : runner.current_job
+        ? "working"
+        : "idle";
+
+export const labelsOf = (runner: Runner) => splitLabels(runner.labels);
+export const splitLabels = (text: string) =>
+  text
+    .split(",")
+    .map((label) => label.trim())
+    .filter(Boolean);
+export const sameLabel = (a: string, b: string) =>
+  a.toLowerCase() === b.toLowerCase();
+
+/** Words that depend on the computer RunnerDeck is running on. */
+export const PLATFORM: Record<
+  Platform,
+  { computer: string; store: string; service: string }
+> = {
+  macos: {
+    computer: "this Mac",
+    store: "macOS Keychain",
+    service: "macOS service. Starts when you log in.",
+  },
+  windows: {
+    computer: "this PC",
+    store: "Windows Credential Manager",
+    service:
+      "Windows service. Starts with Windows. Needs RunnerDeck to run as Administrator.",
+  },
+  linux: {
+    computer: "this computer",
+    store: "your system keyring",
+    service: "systemd service. Starts when you log in.",
+  },
+};
+export const startHint = (platform: Platform, service: boolean) =>
+  service
+    ? PLATFORM[platform].service
+    : "You start it. It keeps going if you quit RunnerDeck.";
+
+export async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Some webviews refuse the clipboard API for the app's own address.
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.append(area);
+    area.select();
+    document.execCommand("copy");
+    area.remove();
+  }
+}
+
+export { invoke };
