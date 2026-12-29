@@ -2,35 +2,45 @@ name: Cross-platform CI
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
   push:
     branches: [main]
 permissions:
   contents: read
 jobs:
-  mac:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, macOS, ARM64]
+  commits:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check Conventional Commits and squash title
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          range="$HEAD_SHA"
+          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then range="$BASE..$HEAD_SHA"; fi
+          git log --format=%s "$range" > "$RUNNER_TEMP/subjects"
+          if [[ -n "$TITLE" ]]; then printf '%s\n' "$TITLE" >> "$RUNNER_TEMP/subjects"; fi
+          if grep -Ev '^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([^)]+\))?!?: [^[:space:]].*$' "$RUNNER_TEMP/subjects"; then
+            echo "::error::Use Conventional Commits, e.g. fix: preserve runner logs"
+            exit 1
+          fi
+  check:
+    if: github.event.action != 'edited'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: npm ci
-      - run: npm run build
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
-
-  check:
-    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main' || vars.RUNNERDECK_HOSTED == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, windows-2025, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
