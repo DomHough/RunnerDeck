@@ -139,6 +139,7 @@ impl Store {
             Err(TryLockError::WouldBlock) => return Ok(slot.last.lock().map_err(err)?.clone()),
             Err(e) => return Err(err(e)),
         };
+        *slot.last.lock().map_err(err)? = None;
         let meta = dir.join(META);
         let runner: Runner = if meta.try_exists().map_err(err)? {
             read_json(&meta)?
@@ -164,6 +165,7 @@ impl Store {
         fs::create_dir_all(&self.base).map_err(err)?;
         let mut runners = Vec::new();
         let mut issues = Vec::new();
+        let mut present = BTreeSet::new();
         let owners = directories(&self.base, &mut issues)?;
         for owner in owners {
             let repos = directories(&owner, &mut issues).unwrap_or_else(|e| {
@@ -185,6 +187,7 @@ impl Store {
                     Vec::new()
                 });
                 for dir in dirs {
+                    present.insert(folder_key(&dir));
                     match file_name(&dir).and_then(|name| self.inspect(&dir, &repository, name)) {
                         Ok(Some(runner)) => runners.push(runner),
                         Ok(None) => {}
@@ -193,6 +196,12 @@ impl Store {
                 }
             }
         }
+        // Retain slots held by other operations, including registrations that
+        // obtained their lock before creating a folder.
+        ENTRIES
+            .lock()
+            .map_err(err)?
+            .retain(|key, slot| present.contains(key) || Arc::strong_count(slot) > 1);
         runners.sort_by_cached_key(|r| r.id.to_lowercase());
         Ok(Snapshot {
             root: self.base.to_string_lossy().into_owned(),

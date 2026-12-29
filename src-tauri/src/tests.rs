@@ -28,6 +28,8 @@ fn count_completed_jobs_once_across_partial_reads() {
     };
     count_jobs(&dir, &mut runner).unwrap();
     assert_eq!(runner.counts.values().map(|c| c.jobs).sum::<u64>(), 0);
+    save(&dir, &runner).unwrap();
+    let mut runner: Runner = read_json(&dir.join(META)).unwrap();
     fs::OpenOptions::new()
         .append(true)
         .open(&file)
@@ -108,12 +110,12 @@ fn live_runner_lifecycle() {
     let name = format!("runnerdeck-smoke-{owner}");
     let dir = location(&repo, &name).unwrap();
     let id = format!("{repo}/{name}");
-    let act = |action| {
-        change(
-            &id,
-            action,
-            &identity::owned(&dir, &owner).ok_or("Test installation changed")?,
-        )
+    let act = |action| -> Result<()> {
+        let expected = identity::owned(&dir, &owner).ok_or("Test installation changed")?;
+        if preflight::execute(&id, action, &expected, None)?.is_some() {
+            return Err("Cannot interrupt a potentially active test runner".into());
+        }
+        Ok(())
     };
     let result = (|| -> Result<()> {
         register(
@@ -177,8 +179,8 @@ fn live_runner_lifecycle() {
         act(Action::Stop)?;
         Ok(())
     })();
-    if let Some(expected) = identity::owned(&dir, &owner) {
-        change(&id, Action::Destroy, &expected).expect("clean up temporary registered runner");
+    if identity::owned(&dir, &owner).is_some() {
+        act(Action::Destroy).expect("clean up temporary registered runner");
     }
     result.unwrap();
 }

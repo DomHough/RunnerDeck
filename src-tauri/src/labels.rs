@@ -56,15 +56,32 @@ pub(super) fn registration_id(dir: &Path, runner: &Runner) -> Result<u64> {
     Ok(runner_id)
 }
 pub(super) fn custom_labels(response: &Value) -> Result<String> {
-    Ok(response["labels"]
+    let labels = response["labels"]
         .as_array()
-        .ok_or("Invalid GitHub runner labels response")?
-        .iter()
-        .filter(|label| label["type"] == "custom")
-        .filter_map(|label| label["name"].as_str())
-        .collect::<Vec<_>>()
-        .join(", "))
+        .ok_or("Invalid GitHub runner labels response")?;
+    let mut custom = Vec::new();
+    for label in labels {
+        match label["type"].as_str() {
+            Some("read-only") => {}
+            Some("custom") => custom.push(
+                label["name"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .ok_or("Missing custom label name")?,
+            ),
+            _ => return Err("Unknown runner label type".into()),
+        }
+    }
+    Ok(custom.join(", "))
 }
+
+#[test]
+fn malformed_live_labels_must_not_be_silently_dropped() {
+    use serde_json::json;
+    assert!(custom_labels(&json!({"labels":[{"type":"custom"}]})).is_err());
+    assert_eq!(custom_labels(&json!({"labels":[{"type":"read-only","name":"Windows"},{"type":"custom","name":"Build"}]})).unwrap(),"Build");
+}
+
 /// Picks up labels changed on GitHub. The request runs outside the lock, so it never holds up the runner list.
 pub(super) fn sync_runner_labels(id: &str) -> Result<()> {
     let dir = parse_id(id)?;

@@ -103,33 +103,36 @@ pub(super) enum Action {
     Destroy,
 }
 
-pub(super) fn change(id: &str, action: Action, expected: &str) -> Result<()> {
-    let dir = parse_id(id)?;
-    if is_setting_up(&dir) {
+pub(super) fn change(
+    dir: &Path,
+    runner: &mut Runner,
+    action: Action,
+    expected: &str,
+) -> Result<()> {
+    if is_setting_up(dir) {
         return Err("This runner is still being set up".into());
     }
-    let mut runner = verify(&dir, expected)?;
     match action {
-        Action::Start => start(&dir, &mut runner),
-        Action::Stop => stop(&dir, &mut runner),
-        Action::Service => set_service(&dir, &mut runner, true),
-        Action::Foreground => set_service(&dir, &mut runner, false),
+        Action::Start => start(dir, runner),
+        Action::Stop => stop(dir, runner),
+        Action::Service => set_service(dir, runner, true),
+        Action::Foreground => set_service(dir, runner, false),
         Action::Destroy => {
             #[cfg(windows)]
             if dir.join(".service").is_file() {
                 platform::require_admin()?;
             }
-            stop(&dir, &mut runner)?;
+            stop(dir, runner)?;
             #[cfg(not(windows))]
             if dir.join(".service").is_file() {
-                set_service(&dir, &mut runner, false)?;
+                set_service(dir, runner, false)?;
             }
-            verify(&dir, expected)?;
+            verify(dir, expected)?;
             if dir.join(".runner").is_file() {
-                unregister_runner(&dir, &runner)?;
+                unregister_runner(dir, runner)?;
             }
-            verify(&dir, &format!("{}:partial", runner.generation))?;
-            fs::remove_dir_all(&dir).map_err(err)
+            verify(dir, &format!("{}:partial", runner.generation))?;
+            fs::remove_dir_all(dir).map_err(err)
         }
     }
 }

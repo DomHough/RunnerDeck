@@ -28,9 +28,8 @@ pub(crate) fn switch(
     was_running: bool,
 ) -> Result<()> {
     let expected = identity(dir, runner)?;
-    let labels = preflight::remote(dir, runner).and_then(|data| custom_labels(&data))?;
+    let labels = runner.labels.clone();
     verify(dir, &expected)?;
-    runner.labels = labels.clone();
     stop(dir, runner)?;
     verify(dir, &expected)?;
     unregister_runner(dir, runner)?;
@@ -40,7 +39,11 @@ pub(crate) fn switch(
             return Err("Installation changed".into());
         }
         if dir.join(".runner").exists() {
-            registration_id(dir, runner)?;
+            // Do not tear down a replacement whose state we cannot verify.
+            let current = preflight::remote(dir, runner)?;
+            if current["busy"].as_bool() != Some(false) {
+                return Err("Cannot recover while the new registration may be busy".into());
+            }
             stop(dir, runner)?;
             unregister_runner(dir, runner)?;
         }

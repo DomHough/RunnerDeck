@@ -40,17 +40,30 @@ pub(crate) fn execute(
 ) -> Result<Option<Warning>> {
     let dir = parse_id(id)?;
     let mut runner = verify(&dir, expected)?;
-    if action != Action::Start && (service_running(&dir) || foreground_running(&dir, &runner)) {
-        let busy = remote(&dir, &runner)
-            .ok()
-            .and_then(|data| data["busy"].as_bool());
+    let running = service_running(&dir) || foreground_running(&dir, &runner);
+    // Windows needs both the labels and the job state from the same live registration.
+    let conversion = cfg!(windows) && matches!(action, Action::Service | Action::Foreground);
+    let data = if conversion {
+        Some(remote(&dir, &runner)?)
+    } else if action != Action::Start && running {
+        remote(&dir, &runner).ok()
+    } else {
+        None
+    };
+    if action != Action::Start && running {
+        let busy = data.as_ref().and_then(|info| info["busy"].as_bool());
         count_jobs(&dir, &mut runner)?;
         let risk = warning(runner.history.as_ref(), busy);
         if risk.is_some() && risk != accepted {
             return Ok(risk);
         }
     }
-    change(id, action, expected)?;
+    // Reopen after waiting for GitHub. A path can now point at another installation.
+    let mut current = verify(&dir, expected)?;
+    if conversion {
+        current.labels = custom_labels(data.as_ref().ok_or("Missing runner registration")?)?;
+    }
+    change(&dir, &mut current, action, expected)?;
     Ok(None)
 }
 
