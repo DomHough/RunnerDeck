@@ -1,5 +1,6 @@
 """Check the application version in every manifest and lockfile."""
 import json
+import os
 import tomllib
 from pathlib import Path
 
@@ -25,3 +26,7 @@ versions = {
 }
 if len(set(versions.values())) != 1:
     raise SystemExit(f"Inconsistent application versions: {versions}")
+
+tag = os.environ.get("RELEASE_TAG")
+if tag and "-dev." not in tag and tag != "v" + versions["npm"]:
+    raise SystemExit(f"Release tag {tag} does not match {versions['npm']}")

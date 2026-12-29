@@ -7,7 +7,7 @@ import {
   type Runner,
 } from "./api";
 import { Activity } from "./activity";
-import { Console } from "./console";
+import { Console } from "./runner-output";
 import { canRun, LabelChips, LabelPicker, useWorkflows } from "./labels";
 import { MODES } from "./new-runner";
 import type { Theme } from "./theme";

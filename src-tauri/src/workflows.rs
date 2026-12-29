@@ -1,6 +1,5 @@
 //! Which runner labels a repository's workflows ask for in `runs-on`.
 use super::{err, github, repo_parts, Result};
-use reqwest::Method;
 use serde::Serialize;
 use serde_yaml_ng::Value;
 
@@ -20,13 +19,10 @@ pub struct Requirement {
 
 pub fn requirements(repo: &str) -> Result<Vec<Requirement>> {
     repo_parts(repo)?;
-    let listing = match github::api(
-        Method::GET,
-        &format!("repos/{repo}/contents/.github/workflows"),
-    ) {
+    let listing = match github::get(&format!("repos/{repo}/contents/.github/workflows")) {
         Ok(listing) => listing,
-        Err(error) if error.starts_with("GitHub API (404") => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+        Err(error) if error.status == Some(404) => return Ok(Vec::new()),
+        Err(error) => return Err(err(error)),
     };
     let files: Vec<(String, String)> = listing
         .as_array()
@@ -88,7 +84,7 @@ fn parse(file: &str, text: &str) -> Vec<Requirement> {
         let (Some(id), Some(runs_on)) = (id.as_str(), job.get("runs-on")) else {
             continue;
         };
-        for variant in resolve(runs_on, job, 0) {
+        for variant in variants(runs_on, job) {
             let known = variant.is_some();
             let mut labels: Vec<String> = Vec::new();
             for label in variant.unwrap_or_default() {
@@ -96,7 +92,7 @@ fn parse(file: &str, text: &str) -> Vec<Requirement> {
                     labels.push(label);
                 }
             }
-            if known && (labels.iter().all(|label| github_hosted(label))) {
+            if known && hosted_only(&labels) {
                 continue;
             }
             let same = found.iter_mut().find(|other| {
@@ -135,61 +131,117 @@ pub fn github_hosted(label: &str) -> bool {
     })
 }
 
-/// Every set of labels a `runs-on` value can mean. `None` is one that can't be known from the file.
-fn resolve(value: &Value, job: &Value, depth: usize) -> Vec<Option<Vec<String>>> {
+/// Never discard an explicit self-hosted job just because a custom label
+/// resembles a hosted image name.
+pub fn hosted_only(labels: &[String]) -> bool {
+    !labels.is_empty() && labels.iter().all(|label| github_hosted(label))
+}
+
+type Row = serde_yaml_ng::Mapping;
+
+fn variants(runs_on: &Value, job: &Value) -> Vec<Option<Vec<String>>> {
+    let Some(matrix) = job.get("strategy").and_then(|s| s.get("matrix")) else {
+        return vec![resolve(runs_on, &Row::new(), 0)];
+    };
+    let Some(rows) = matrix.as_mapping().and_then(expand) else {
+        // A static label can still be known when the matrix is dynamic.
+        return vec![resolve(runs_on, &Row::new(), 0)];
+    };
+    rows.iter().map(|row| resolve(runs_on, row, 0)).collect()
+}
+
+/// Build original combinations first. An include may augment multiple original
+/// rows, but standalone includes must never be merged with subsequent ones.
+fn expand(matrix: &Row) -> Option<Vec<Row>> {
+    let mut rows = vec![Row::new()];
+    let mut axes = Vec::new();
+    for (key, values) in matrix {
+        if matches!(key.as_str()?, "include" | "exclude") {
+            continue;
+        }
+        let values = values.as_sequence()?;
+        if rows.len().checked_mul(values.len())? > MAX_VARIANTS {
+            return None;
+        }
+        axes.push(key);
+        let mut next = Vec::new();
+        for row in rows {
+            for value in values {
+                let mut item = row.clone();
+                item.insert(key.clone(), value.clone());
+                next.push(item);
+            }
+        }
+        rows = next;
+    }
+    if axes.is_empty() {
+        rows.clear()
+    }
+    if let Some(excludes) = matrix.get("exclude") {
+        for exclude in excludes.as_sequence()? {
+            let pattern = exclude.as_mapping()?;
+            rows.retain(|row| !pattern.iter().all(|(k, v)| row.get(k) == Some(v)));
+        }
+    }
+    let originals = rows.len();
+    if let Some(includes) = matrix.get("include") {
+        for include in includes.as_sequence()? {
+            let additions = include.as_mapping()?;
+            let mut matched = false;
+            for row in &mut rows[..originals] {
+                if axes.iter().any(|key| {
+                    additions
+                        .get(*key)
+                        .is_some_and(|v| row.get(*key) != Some(v))
+                }) {
+                    continue;
+                }
+                for (k, v) in additions {
+                    row.insert(k.clone(), v.clone());
+                }
+                matched = true;
+            }
+            if !matched {
+                rows.push(additions.clone());
+            }
+            if rows.len() > MAX_VARIANTS {
+                return None;
+            }
+        }
+    }
+    Some(rows)
+}
+
+fn resolve(value: &Value, row: &Row, depth: usize) -> Option<Vec<String>> {
     if depth > 8 {
-        return vec![None];
+        return None;
     }
     match value {
-        Value::String(text) => match expression(text) {
-            None if text.contains("${{") => vec![None],
-            None => vec![Some(vec![text.trim().to_owned()])],
-            Some((before, inner, after)) => {
-                let Some(options) = matrix(inner, job) else {
-                    return vec![None];
-                };
-                let whole = before.trim().is_empty() && after.trim().is_empty();
-                let mut all = Vec::new();
-                for option in options.iter().take(MAX_VARIANTS) {
-                    if whole {
-                        all.extend(resolve(option, job, depth + 1));
-                    } else if let Some(part) = scalar(option) {
-                        let text = Value::String(format!("{before}{part}{after}"));
-                        all.extend(resolve(&text, job, depth + 1));
-                    } else {
-                        all.push(None);
-                    }
-                    if all.len() >= MAX_VARIANTS {
-                        break;
-                    }
-                }
-                all
+        Value::String(text) if !text.contains("${{") => Some(vec![text.trim().to_owned()]),
+        Value::String(text) => {
+            let (before, inner, after) = expression(text)?;
+            let mut path = inner.strip_prefix("matrix.")?.split('.');
+            let mut part = row.get(path.next()?)?;
+            for field in path {
+                part = part.get(field)?;
             }
-        },
-        Value::Sequence(items) => {
-            let mut sets: Vec<Option<Vec<String>>> = vec![Some(Vec::new())];
-            for item in items {
-                let options = resolve(item, job, depth + 1);
-                sets = sets
-                    .iter()
-                    .flat_map(|set| {
-                        options.iter().map(move |option| {
-                            let mut joined = set.clone()?;
-                            joined.extend(option.clone()?);
-                            Some(joined)
-                        })
-                    })
-                    .take(MAX_VARIANTS)
-                    .collect();
+            if before.trim().is_empty() && after.trim().is_empty() {
+                return resolve(part, row, depth + 1);
             }
-            sets
+            let label = format!("{before}{}{after}", scalar(part)?);
+            resolve(&Value::String(label), row, depth + 1)
         }
-        // Runner groups belong to organizations, so a repository's runner can't answer for one.
-        Value::Mapping(map) if !map.contains_key("group") => map
-            .get("labels")
-            .map(|labels| resolve(labels, job, depth + 1))
-            .unwrap_or_else(|| vec![None]),
-        _ => vec![None],
+        Value::Sequence(items) => {
+            let mut result = Vec::new();
+            for item in items {
+                result.extend(resolve(item, row, depth + 1)?);
+            }
+            Some(result)
+        }
+        Value::Mapping(map) if !map.contains_key("group") => {
+            resolve(map.get("labels")?, row, depth + 1)
+        }
+        _ => None,
     }
 }
 
@@ -205,45 +257,6 @@ fn scalar(value: &Value) -> Option<String> {
         _ => None,
     }
 }
-/// The values `matrix.key` (or `matrix.key.field`) can take, including those added by `include`.
-fn matrix(expression: &str, job: &Value) -> Option<Vec<Value>> {
-    let mut path = expression.strip_prefix("matrix.")?.split('.');
-    let key = path.next()?;
-    let fields: Vec<&str> = path.collect();
-    let plain = |part: &str| {
-        !part.is_empty()
-            && part
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    };
-    if !plain(key) || !fields.iter().all(|field| plain(field)) {
-        return None;
-    }
-    let matrix = job.get("strategy")?.get("matrix")?.as_mapping()?;
-    let mut values: Vec<Value> = Vec::new();
-    match matrix.get(key) {
-        Some(Value::Sequence(items)) => values.extend(items.iter().cloned()),
-        Some(_) => return None,
-        None => {}
-    }
-    match matrix.get("include") {
-        Some(Value::Sequence(items)) => {
-            values.extend(items.iter().filter_map(|item| item.get(key).cloned()))
-        }
-        Some(_) => return None,
-        None => {}
-    }
-    let values: Vec<Value> = values
-        .into_iter()
-        .filter_map(|value| {
-            fields
-                .iter()
-                .try_fold(value, |value, field| value.get(field).cloned())
-        })
-        .collect();
-    (!values.is_empty()).then_some(values)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,5 +342,46 @@ jobs:
             assert_eq!(needs(&text), [(vec!["a".to_owned()], vec![], false)]);
         }
         assert!(!needs("jobs: [")[0].2);
+    }
+
+    #[test]
+    fn matrix_fields_keep_their_original_pairs() {
+        let text = r#"jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: Linux, cpu: X64 }
+          - { os: macOS, cpu: ARM64 }
+    runs-on: [self-hosted, "${{ matrix.os }}", "${{ matrix.cpu }}"]"#;
+        assert_eq!(
+            needs(text),
+            [
+                known(&["build"], &["self-hosted", "Linux", "X64"]),
+                known(&["build"], &["self-hosted", "macOS", "ARM64"])
+            ]
+        );
+    }
+
+    #[test]
+    fn removes_excluded_rows_before_adding_extra_fields() {
+        let text = r#"jobs:
+  test:
+    strategy:
+      matrix:
+        os: [macOS, Linux]
+        cpu: [ARM64, X64]
+        exclude: [{os: macOS, cpu: X64}]
+        include: [{tool: build}]
+    runs-on: [self-hosted, "${{ matrix.os }}", "${{ matrix.cpu }}", "${{ matrix.tool }}"]"#;
+        let rows = needs(text);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|(_, labels, known)| *known
+            && labels[3] == "build"
+            && !(labels[1] == "macOS" && labels[2] == "X64")));
+        assert!(!hosted_only(&[
+            "self-hosted".into(),
+            "ubuntu-24-build".into()
+        ]));
     }
 }

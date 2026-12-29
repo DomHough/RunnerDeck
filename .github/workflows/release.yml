@@ -54,8 +54,15 @@ jobs:
             echo "channel=dev" >> "$GITHUB_OUTPUT"
             echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           fi
-  build:
+  validate:
     needs: prepare
+    if: needs.prepare.outputs.tag != ''
+    uses: ./.github/workflows/ci.yml
+    with:
+      sha: ${{ needs.prepare.outputs.sha }}
+      tag: ${{ needs.prepare.outputs.tag }}
+  build:
+    needs: [prepare, validate]
     if: needs.prepare.outputs.tag != ''
     strategy:
       fail-fast: false
@@ -99,28 +106,39 @@ jobs:
           bundles: ${{ matrix.bundles }}
           signing-key: ${{ secrets.RUNNERDECK_UPDATE_KEY }}
   publish:
-    needs: [prepare, build]
+    needs: [prepare, validate, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.prepare.outputs.tag }}
       SHA: ${{ needs.prepare.outputs.sha }}
       CHANNEL: ${{ needs.prepare.outputs.channel }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: runnerdeck-*
+          path: release-assets
           merge-multiple: true
+      - name: Verify every signed package and version
+        run: |
+          cargo run --locked --manifest-path .github/verify-release/Cargo.toml -- release-assets "${TAG#v}" \
+            RunnerDeck-{arm64,x64}.{zip,app.tar.gz} RunnerDeck-windows-x64-setup.exe RunnerDeck-linux-x64.{deb,AppImage}
       - name: Validate and publish the complete release
+        working-directory: release-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           for arch in arm64 x64; do
             unzip -tq "RunnerDeck-$arch.zip"
             tar -tzf "RunnerDeck-$arch.app.tar.gz" >/dev/null
           done
-          for file in RunnerDeck-{arm64,x64}.app.tar.gz RunnerDeck-windows-x64-setup.exe RunnerDeck-linux-x64.{deb,AppImage}; do
+          for file in RunnerDeck-{arm64,x64}.{zip,app.tar.gz} RunnerDeck-windows-x64-setup.exe RunnerDeck-linux-x64.{deb,AppImage}; do
             test -s "$file"
             test -s "$file.sig"
           done

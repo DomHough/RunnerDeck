@@ -1,0 +1,277 @@
+/* Screens. Colours, radii and type come from tokens.css, controls from ui.css. */
+* {
+  box-sizing: border-box;
+}
+html,
+body,
+#root {
+  height: 100%;
+}
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-synthesis: none;
+}
+h1,
+h2,
+p,
+ol,
+ul {
+  margin: 0;
+}
+.soft {
+  color: var(--ink-soft);
+}
+.ink {
+  color: var(--ink);
+}
+.wrap {
+  overflow-wrap: anywhere;
+}
+.stack {
+  display: flex;
+  flex-direction: column;
+}
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.gap-1 {
+  gap: 4px;
+}
+.gap-2 {
+  gap: 8px;
+}
+.gap-3 {
+  gap: 12px;
+}
+.gap-5 {
+  gap: 20px;
+}
+.app {
+  height: 100%;
+  display: flex;
+}
+.scroll {
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--edge) transparent;
+}
+.app-icon {
+  display: block;
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+.rail {
+  flex: none;
+  width: 288px;
+  display: flex;
+  flex-direction: column;
+  background: var(--rail);
+  border-right: 1px solid var(--line);
+}
+.rail-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 20px 12px 16px 16px;
+}
+.rail-head > div {
+  flex: 1;
+  min-width: 0;
+}
+.rail-head .app-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
+}
+.rail-find {
+  padding: 0 16px 12px;
+}
+.rail-list {
+  flex: 1;
+  min-height: 0;
+  padding: 4px 8px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.rail-list h2 {
+  padding: 0 0 2px;
+}
+.rail-list p {
+  padding: 4px 10px;
+}
+.rail-foot {
+  padding: 12px 16px 16px;
+  border-top: 1px solid var(--line);
+}
+
+.page {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 28px 32px 24px;
+}
+.page-runner {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+.page-runner > * {
+  flex: none;
+}
+.page-runner > .activity {
+  flex: 1 0 320px;
+  min-height: 320px;
+}
+.runner-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+}
+.runner-head > :first-child {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+.runner-path {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+.facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(236px, 1fr));
+  gap: 24px 32px;
+  align-items: start;
+}
+.facts h2 {
+  color: var(--ink-soft);
+}
+.facts section {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.facts section > .label-picker {
+  align-self: stretch;
+}
+.empty {
+  margin: auto;
+  max-width: 380px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.rd-chip {
+  max-width: 100%;
+}
+.rd-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.label-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.label-add {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+.label-add > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+.label-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  max-width: 100%;
+  padding: 3px 10px 3px 8px;
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink);
+  font: 450 12px/16px var(--font-mono);
+  overflow-wrap: anywhere;
+  text-align: left;
+  cursor: pointer;
+}
+.label-pick:hover:not(:disabled) {
+  background: var(--hover);
+}
+.label-pick[aria-pressed="true"] {
+  background: var(--selected);
+}
+.label-pick:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+.label-pick:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+.flows {
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+.flows li {
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.flows li + li {
+  border-top: 1px solid var(--line);
+}
+.flow-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 2px 12px;
+}
+.flow-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-soft);
+}
+.flow-state[data-ok="true"] {
+  color: var(--ink);
+}
+.flow-needs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+.need {
+  color: var(--ink-soft);
+}
+.need-wrong {
+  color: var(--ink);
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}

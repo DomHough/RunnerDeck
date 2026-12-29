@@ -3086,6 +3086,8 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-updater",
+ "uuid",
+ "windows-sys 0.61.2",
  "zip 4.6.1",
 ]
 

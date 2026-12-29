@@ -36,6 +36,7 @@ export type Job = {
   steps: Step[];
 };
 export type Runner = {
+  identity: string;
   id: string;
   repo: string;
   name: string;
@@ -50,7 +51,7 @@ export type Runner = {
   recent: Finished[];
   registered: boolean;
 };
-export type Snapshot = { root: string; runners: Runner[] };
+export type Snapshot = { issues: string[]; root: string; runners: Runner[] };
 export type Registration = {
   repo: string;
   name: string;
@@ -111,7 +112,10 @@ export type RunnerState = "idle" | "working" | "stopped" | "unregistered";
 export const message = (error: unknown) =>
   typeof error === "string"
     ? error
-    : error instanceof Error
+    : typeof error === "object" &&
+        error !== null &&
+        "message" in error &&
+        typeof error.message === "string"
       ? error.message
       : String(error);
 
@@ -177,3 +181,23 @@ export async function copyText(text: string) {
 }
 
 export { invoke };
+
+export type RunnerAction =
+  "start" | "stop" | "service" | "foreground" | "destroy";
+export type Interruption = {
+  job: string | null;
+  started: string | null;
+  busy: boolean | null;
+};
+export function runAction(
+  { id, identity }: Runner,
+  action: RunnerAction,
+  accepted?: Interruption,
+) {
+  return invoke<Interruption | null>("runner_action", {
+    id,
+    identity,
+    action,
+    accepted,
+  });
+}

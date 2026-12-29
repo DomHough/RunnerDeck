@@ -1,8 +1,13 @@
-import { useEffect, useRef, useState } from "react";
-import { Channel } from "@tauri-apps/api/core";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useUpdates } from "./updates";
+import { useSnapshot } from "./snapshot";
+import { Session, createSession } from "./session";
 import icon from "../src-tauri/icons/128x128@2x.png";
 import {
   invoke,
+  runAction,
+  type RunnerAction,
+  type Interruption,
   labelsOf,
   message,
   sameLabel,
@@ -10,9 +15,7 @@ import {
   stateOf,
   type Batch,
   type Platform,
-  type Release,
   type Runner,
-  type Snapshot,
 } from "./api";
 import { useInstalls } from "./installs";
 import { duplicateName, NewRunner, type Prefill } from "./new-runner";
@@ -33,8 +36,11 @@ import {
   TextField,
 } from "./ui";
 
-type Screen =
-  "runner" | "repo" | "queue" | "new" | "setup" | "settings" | "sign-in";
+type Screen = "runner" | "queue" | "new" | "settings" | "sign-in";
+type Page =
+  | { kind: Screen }
+  | { kind: "repo"; repo: string }
+  | { kind: "setup"; id: number };
 /** `offline` means GitHub couldn't be reached, which says nothing about being signed in. */
 type Auth =
   | { state: "checking" }
@@ -42,120 +48,55 @@ type Auth =
   | { state: "out"; error?: string }
   | { state: "offline"; error: string };
 type Ask =
-  | { kind: "stop"; id: string; action: "stop" | "service" | "foreground" }
-  | { kind: "remove"; id: string };
+  | {
+      kind: "stop";
+      identity: string;
+      id: string;
+      action: RunnerAction;
+      warning: Interruption;
+    }
+  | { kind: "remove"; identity: string; id: string };
 const SKIPPED = "skipped-sign-in";
-const unreachable = (error: string) =>
-  /^GitHub API \((?!401)|sending request|timed out/.test(error);
-
-function useUpdates() {
-  const [release, setRelease] = useState<Release | null>();
-  const [checking, setChecking] = useState(false);
-  const [error, setError] = useState("");
-  const [installing, setInstalling] = useState("");
-  const [dev, setDevState] = useState(false);
-  useEffect(() => {
-    invoke<{ dev_releases: boolean }>("get_settings")
-      .then((s) => setDevState(s.dev_releases))
-      .catch((e) => setError(message(e)));
-  }, []);
-  const check = async (channel = dev) => {
-    setError("");
-    setChecking(true);
-    try {
-      setRelease(
-        await invoke<Release | null>("update_status", { dev: channel }),
-      );
-    } catch (e) {
-      setRelease(undefined);
-      setError(message(e));
-    } finally {
-      setChecking(false);
-    }
-  };
-  const install = async (version: string) => {
-    setError("");
-    setInstalling("Preparing update…");
-    try {
-      const progress = new Channel<string>();
-      progress.onmessage = setInstalling;
-      await invoke("install_update", { version, progress });
-    } catch (e) {
-      setInstalling("");
-      setError(message(e));
-    }
-  };
-  const setDev = async (next: boolean) => {
-    try {
-      await invoke("set_settings", { devReleases: next });
-      setDevState(next);
-      setRelease(undefined);
-      await check(next);
-    } catch (e) {
-      setError(message(e));
-    }
-  };
-  return {
-    release,
-    checking,
-    error,
-    installing,
-    dev,
-    check: () => void check(),
-    install: (version: string) => void install(version),
-    view: (url: string) =>
-      void invoke("open_release", { url }).catch((e) => setError(message(e))),
-    setDev: (next: boolean) => void setDev(next),
-    forget: () => {
-      setRelease(undefined);
-      setError("");
-    },
-  };
-}
-
 export function App() {
-  const [snapshot, setSnapshot] = useState<Snapshot>();
-  const [selected, setSelected] = useState("");
-  const [screen, setScreen] = useState<Screen>("runner");
+  const [page, navigate] = useState<Page>({ kind: "runner" });
+  const screen = page.kind;
+  const setScreen = (kind: Screen) => navigate({ kind });
+  const setupId = page.kind === "setup" ? page.id : undefined;
+  const openRepo = page.kind === "repo" ? page.repo : "";
   const afterSignIn = useRef<Screen>("runner");
   const [auth, setAuth] = useState<Auth>({ state: "checking" });
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<{ id: string; action: string }>();
+  const [busy, setBusy] = useState<ReadonlyMap<string, string>>(new Map());
   // The form keeps what was typed until it is opened afresh, so it has a number.
   const [form, setForm] = useState<{ key: number; prefill?: Prefill }>({
     key: 0,
   });
-  const [setupId, setSetupId] = useState(0);
-  const [openRepo, setOpenRepo] = useState("");
-  const [ask, setAsk] = useState<Ask>();
+  const [prompts, setPrompts] = useState<Ask[]>([]);
+  const ask = prompts[0];
+  const dismiss = () => {
+    setTyped("");
+    setPrompts((queue) => queue.slice(1));
+  };
   const [typed, setTyped] = useState("");
   const [filter, setFilter] = useState("");
   const [platform, setPlatform] = useState<Platform>("macos");
   const [machine, setMachine] = useState<string[]>([]);
   const [version, setVersion] = useState("");
   const { choice, theme, choose } = useTheme();
-  const updates = useUpdates();
+  const updates = useUpdates(screen === "settings");
 
-  const runners = snapshot?.runners ?? [];
-  const runner = runners.find((r) => r.id === selected);
   const signedIn = auth.state === "in";
-
-  const refresh = async () => {
-    const result = await invoke<Snapshot>("snapshot");
-    setSnapshot(result);
-    setSelected((old) =>
-      result.runners.some((r) => r.id === old)
-        ? old
-        : (result.runners[0]?.id ?? ""),
-    );
-  };
+  const login = signedIn ? auth.login : "";
+  const session = useMemo(() => createSession(login), [login]);
+  const { runners, runner, selected, setSelected, snapshot, refresh } =
+    useSnapshot(signedIn, setError);
   const checkAuth = async () => {
     try {
       setAuth({ state: "in", login: await invoke<string>("auth_status") });
     } catch (e) {
       const text = message(e);
       setAuth(
-        unreachable(text)
+        typeof e === "object" && e !== null && "offline" in e && e.offline
           ? { state: "offline", error: text }
           : {
               state: "out",
@@ -165,22 +106,6 @@ export function App() {
     }
   };
   useEffect(() => {
-    let live = true;
-    let timer: ReturnType<typeof setTimeout>;
-    let failed = "";
-    const poll = async () => {
-      try {
-        await refresh();
-        failed = "";
-      } catch (e) {
-        // The same failure every two seconds is one message, not a stream of them.
-        const text = message(e);
-        if (live && text !== failed) setError(text);
-        failed = text;
-      }
-      if (live) timer = setTimeout(poll, 2000);
-    };
-    void poll();
     void checkAuth();
     invoke<string>("app_version")
       .then(setVersion)
@@ -191,17 +116,13 @@ export function App() {
     invoke<string[]>("machine_labels")
       .then(setMachine)
       .catch(() => {});
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
   }, []);
 
-  const signIn = (then: Screen = "runner") => {
+  const signIn = useCallback((then: Screen = "runner") => {
     afterSignIn.current = then;
-    setAsk(undefined);
-    setScreen("sign-in");
-  };
+    setPrompts([]);
+    navigate({ kind: "sign-in" });
+  }, []);
   // The first run opens on Connect GitHub. Later runs, or with runners here, start on them.
   const greeted = useRef(false);
   useEffect(() => {
@@ -213,47 +134,17 @@ export function App() {
       !localStorage.getItem(SKIPPED)
     )
       signIn();
-  }, [snapshot, auth]);
+  }, [snapshot, auth, signIn]);
 
-  // Labels can be changed on GitHub too, so look when a runner is opened.
-  const selectedId = runner?.registered ? runner.id : "";
-  useEffect(() => {
-    if (!selectedId || !signedIn) return;
-    invoke("sync_labels", { id: selectedId })
-      .then(refresh)
-      .catch(() => {});
-  }, [selectedId, signedIn]);
-
-  // Notes where each running job is on GitHub, so history can link to it later.
-  const unlinked = runners
-    .filter((r) => r.running && r.current_job && !r.current_link)
-    .map((r) => r.id)
-    .join("\n");
-  useEffect(() => {
-    if (!unlinked || !signedIn) return;
-    const look = () =>
-      unlinked
-        .split("\n")
-        .forEach((id) =>
-          invoke("runner_job", { id, running: true }).catch(() => {}),
-        );
-    const first = setTimeout(look, 3000);
-    const again = setInterval(look, 20_000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(again);
-    };
-  }, [unlinked, signedIn]);
-
-  /** Runs one change at a time and reports whether it worked. */
+  /** Runs one change per runner at a time and reports whether it worked. */
   const change = async (
     id: string,
     action: string,
     run: () => Promise<unknown>,
   ) => {
-    if (busy) return false;
+    if (busy.has(id)) return false;
     setError("");
-    setBusy({ id, action });
+    setBusy((old) => new Map(old).set(id, action));
     try {
       await run();
       return true;
@@ -263,12 +154,41 @@ export function App() {
       return false;
     } finally {
       await refresh().catch(() => {});
-      setBusy(undefined);
+      setBusy((old) => {
+        const next = new Map(old);
+        next.delete(id);
+        return next;
+      });
     }
   };
-  const act = async (id: string, action: string) => {
-    await change(id, action, () => invoke("runner_action", { id, action }));
-    setAsk(undefined);
+  const act = async (
+    r: Runner,
+    action: RunnerAction,
+    accepted?: Interruption,
+  ) => {
+    let warning: Interruption | null = null;
+    await change(r.id, action, async () => {
+      warning = await runAction(r, action, accepted);
+    });
+    const risk: Interruption | null = warning;
+    setPrompts((queue) => {
+      const remaining = queue.filter(
+        (prompt) => prompt.identity !== r.identity,
+      );
+      return risk
+        ? [
+            ...remaining,
+            {
+              kind: "stop",
+              id: r.id,
+              identity: r.identity,
+              action,
+              warning: risk,
+            },
+          ]
+        : remaining;
+    });
+    if (ask?.identity === r.identity) setTyped("");
   };
   const open = (id: string) => {
     setSelected(id);
@@ -276,22 +196,18 @@ export function App() {
   };
   const toggle = (r: Runner) => {
     const state = stateOf(r);
-    if (state === "working") {
-      open(r.id);
-      setAsk({ kind: "stop", id: r.id, action: "stop" });
-    } else void act(r.id, state === "idle" ? "stop" : "start");
+    void act(r, state === "idle" || state === "working" ? "stop" : "start");
   };
   const setMode = (r: Runner, service: boolean) => {
     const action = service ? "service" : "foreground";
     // Windows registers the runner again to change this, which needs GitHub.
     if (platform === "windows" && auth.state === "out") return signIn();
-    if (stateOf(r) === "working") setAsk({ kind: "stop", id: r.id, action });
-    else void act(r.id, action);
+    void act(r, action);
   };
   const askRemove = (r: Runner) => {
     if (r.registered && auth.state === "out") return signIn();
     setTyped("");
-    setAsk({ kind: "remove", id: r.id });
+    setPrompts([{ identity: r.identity, kind: "remove", id: r.id }]);
   };
   const openForm = (prefill?: Prefill) => {
     setError("");
@@ -300,8 +216,7 @@ export function App() {
     else setScreen("new");
   };
   const openSetup = (id: number) => {
-    setSetupId(id);
-    setScreen("setup");
+    navigate({ kind: "setup", id });
   };
   const installs = useInstalls(refresh, ({ id, repo, names }) => {
     if (screen !== "setup" || setupId !== id) return;
@@ -310,7 +225,7 @@ export function App() {
   const { batches } = installs;
   const queue = useQueue(
     runners,
-    signedIn,
+    session,
     screen === "queue" || screen === "repo",
   );
   // Runners being set up have a row of their own until they are ready.
@@ -345,11 +260,15 @@ export function App() {
     runners,
     pending,
     machine,
-    busy: !!busy,
-    onStart: (r) => void act(r.id, "start").then(queue.refresh),
+    busy,
+    onStart: (r) => void act(r, "start").then(queue.refresh),
     onAddLabels: (r, labels) =>
       void change(r.id, "labels", () =>
-        invoke("add_runner_labels", { id: r.id, labels: labels.join(",") }),
+        invoke("add_runner_labels", {
+          id: r.id,
+          identity: r.identity,
+          labels: labels.join(","),
+        }),
       ).then(queue.refresh),
   };
   const editSetup = (batch: Batch) => {
@@ -373,11 +292,23 @@ export function App() {
     try {
       await invoke("sign_out");
       setAuth({ state: "out" });
-      updates.forget();
     } catch (e) {
       setError(message(e));
     }
   };
+
+  const asked =
+    ask && runners.find((r) => r.id === ask.id && r.identity === ask.identity);
+  useEffect(() => {
+    if (!prompts.length) return;
+    const valid = prompts.filter((prompt) =>
+      runners.some((r) => r.id === prompt.id && r.identity === prompt.identity),
+    );
+    if (valid.length !== prompts.length) {
+      setPrompts(valid);
+      if (!asked) setTyped("");
+    }
+  }, [prompts, runners, asked]);
 
   if (screen === "sign-in")
     return (
@@ -424,13 +355,17 @@ export function App() {
         .map((label) => [label.toLowerCase(), label]),
     ).values(),
   ];
-  const asked = ask && runners.find((r) => r.id === ask.id);
   const failure = error && (
     <Banner tone="fail" title={error} onDismiss={() => setError("")} />
   );
   const notice = (
     <>
       {failure}
+      {snapshot?.issues.map((issue) => (
+        <Banner key={issue} tone="fail" title="Could not read a runner">
+          {issue}
+        </Banner>
+      ))}
       {failedSetup && (
         <Banner
           tone="fail"
@@ -462,284 +397,297 @@ export function App() {
     </>
   );
   return (
-    <div className="app">
-      <aside className="rail">
-        <header className="rail-head">
-          <img className="app-icon" src={icon} alt="" />
-          <div>
-            <div className="heading">RunnerDeck</div>
-            <div className="small soft">
-              {runners.length
-                ? `${runners.filter((r) => r.running).length} of ${runners.length} running`
-                : pending.length
-                  ? "Setting up your first runner"
-                  : "No runners yet"}
+    <Session.Provider value={session}>
+      <div className="app">
+        <aside className="rail">
+          <header className="rail-head">
+            <img className="app-icon" src={icon} alt="" />
+            <div>
+              <div className="heading">RunnerDeck</div>
+              <div className="small soft">
+                {runners.length
+                  ? `${runners.filter((r) => r.running).length} of ${runners.length} running`
+                  : pending.length
+                    ? "Setting up your first runner"
+                    : "No runners yet"}
+              </div>
             </div>
+            <Button
+              variant="quiet"
+              icon="settings"
+              iconOnly="Settings"
+              onClick={() => setScreen("settings")}
+            />
+          </header>
+          <div className="rail-nav">
+            <button
+              type="button"
+              className="nav"
+              aria-current={screen === "queue" ? "page" : undefined}
+              onClick={() => setScreen("queue")}
+            >
+              <Icon name="list" />
+              <span>Queue</span>
+              <span className="small soft">
+                {!!queue.queue?.jobs.length &&
+                  `${queue.queue.jobs.length} waiting`}
+              </span>
+            </button>
           </div>
-          <Button
-            variant="quiet"
-            icon="settings"
-            iconOnly="Settings"
-            onClick={() => setScreen("settings")}
-          />
-        </header>
-        <div className="rail-nav">
-          <button
-            type="button"
-            className="nav"
-            aria-current={screen === "queue" ? "page" : undefined}
-            onClick={() => setScreen("queue")}
-          >
-            <Icon name="list" />
-            <span>Queue</span>
-            <span className="small soft">
-              {!!queue.queue?.jobs.length &&
-                `${queue.queue.jobs.length} waiting`}
-            </span>
-          </button>
-        </div>
-        <div className="rail-find">
-          <TextField
-            label="Find a runner"
-            hideLabel
-            icon="search"
-            type="search"
-            placeholder="Find a runner"
-            value={filter}
-            onChange={setFilter}
-          />
-        </div>
-        <nav className="rail-list scroll" aria-label="Runners">
-          {repos.map((repo) => (
-            <div key={repo}>
-              <h2>
-                <button
-                  type="button"
-                  className="repo-head code-small"
-                  title="Open repository page"
-                  aria-current={
-                    screen === "repo" && sameLabel(openRepo, repo)
-                      ? "page"
-                      : undefined
-                  }
-                  onClick={() => {
-                    setOpenRepo(repo);
-                    setScreen("repo");
-                  }}
-                >
-                  {repo}
-                </button>
-              </h2>
-              {shown
-                .filter((r) => sameLabel(r.repo, repo))
-                .map((r) => (
-                  <RunnerRow
-                    key={r.id}
-                    name={r.name}
-                    state={stateOf(r)}
-                    job={r.current_job}
-                    selected={screen === "runner" && r.id === selected}
-                    disabled={!!busy}
-                    onSelect={() => open(r.id)}
-                    onToggle={() => toggle(r)}
-                  />
-                ))}
-              {shownPending
-                .filter((r) => sameLabel(r.repo, repo))
-                .map((r) => (
-                  <PendingRow
-                    key={r.id}
-                    name={r.name}
-                    state={r.state}
-                    selected={
-                      screen === "setup" && r.batch.id === setupId && r.next
+          <div className="rail-find">
+            <TextField
+              label="Find a runner"
+              hideLabel
+              icon="search"
+              type="search"
+              placeholder="Find a runner"
+              value={filter}
+              onChange={setFilter}
+            />
+          </div>
+          <nav className="rail-list scroll" aria-label="Runners">
+            {repos.map((repo) => (
+              <div key={repo}>
+                <h2>
+                  <button
+                    type="button"
+                    className="repo-head code-small"
+                    title="Open repository page"
+                    aria-current={
+                      screen === "repo" && sameLabel(openRepo, repo)
+                        ? "page"
+                        : undefined
                     }
-                    onSelect={() => openSetup(r.batch.id)}
-                  />
-                ))}
-            </div>
-          ))}
-          {used.length > 0 && !repos.length && (
-            <p className="body soft wrap">No runners match “{filter}”.</p>
-          )}
-        </nav>
-        <div className="rail-foot">
-          <Button icon="plus" block onClick={() => openForm()}>
-            New runner
-          </Button>
-        </div>
-      </aside>
-      {(screen === "new" ||
-        screen === "queue" ||
-        showRepo ||
-        (screen === "setup" && setup)) && (
-        <div className="page-slot">
-          {failure && <div className="page-notice">{failure}</div>}
-          {showRepo ? (
-            <RepoPage
-              key={openRepo}
-              repo={openRepo}
-              queue={queue}
-              context={queueContext}
-              signedIn={signedIn}
-              onNew={() => openForm({ title: "New runner", repo: openRepo })}
-              onShow={(r) => open(r.id)}
-              onError={setError}
-            />
-          ) : screen === "queue" ? (
-            <QueuePage
-              state={queue}
-              context={queueContext}
-              signedIn={signedIn}
-              onDuplicate={duplicate}
-              onShow={(r) => open(r.id)}
-              onSignIn={() => signIn("queue")}
-              onError={setError}
-            />
-          ) : screen === "new" ? (
-            <NewRunner
-              key={form.key}
+                    onClick={() => {
+                      navigate({ kind: "repo", repo });
+                    }}
+                  >
+                    {repo}
+                  </button>
+                </h2>
+                {shown
+                  .filter((r) => sameLabel(r.repo, repo))
+                  .map((r) => (
+                    <RunnerRow
+                      key={r.id}
+                      name={r.name}
+                      state={stateOf(r)}
+                      job={r.current_job}
+                      selected={screen === "runner" && r.id === selected}
+                      disabled={busy.has(r.id)}
+                      onSelect={() => open(r.id)}
+                      onToggle={() => toggle(r)}
+                    />
+                  ))}
+                {shownPending
+                  .filter((r) => sameLabel(r.repo, repo))
+                  .map((r) => (
+                    <PendingRow
+                      key={r.id}
+                      name={r.name}
+                      state={r.state}
+                      selected={
+                        screen === "setup" && r.batch.id === setupId && r.next
+                      }
+                      onSelect={() => openSetup(r.batch.id)}
+                    />
+                  ))}
+              </div>
+            ))}
+            {used.length > 0 && !repos.length && (
+              <p className="body soft wrap">No runners match “{filter}”.</p>
+            )}
+          </nav>
+          <div className="rail-foot">
+            <Button icon="plus" block onClick={() => openForm()}>
+              New runner
+            </Button>
+          </div>
+        </aside>
+        {(screen === "new" ||
+          screen === "queue" ||
+          showRepo ||
+          (screen === "setup" && setup)) && (
+          <div className="page-slot">
+            {failure && <div className="page-notice">{failure}</div>}
+            {showRepo ? (
+              <RepoPage
+                key={openRepo}
+                repo={openRepo}
+                queue={queue}
+                context={queueContext}
+                signedIn={signedIn}
+                onNew={() => openForm({ title: "New runner", repo: openRepo })}
+                onShow={(r) => open(r.id)}
+                onError={setError}
+              />
+            ) : screen === "queue" ? (
+              <QueuePage
+                state={queue}
+                context={queueContext}
+                signedIn={signedIn}
+                onDuplicate={duplicate}
+                onShow={(r) => open(r.id)}
+                onSignIn={() => signIn("queue")}
+                onError={setError}
+              />
+            ) : screen === "new" ? (
+              <NewRunner
+                key={form.key}
+                platform={platform}
+                machine={machine}
+                used={used}
+                root={snapshot?.root ?? "~/runners"}
+                others={others()}
+                prefill={form.prefill}
+                onRegister={(batch) => openSetup(installs.add(batch))}
+                onCancel={() => setScreen("runner")}
+              />
+            ) : (
+              setup && (
+                <SetupPage
+                  batch={setup}
+                  first={setup === batches.find((batch) => !batch.error)}
+                  onRetry={() => installs.retry(setup.id)}
+                  onEdit={() => editSetup(setup)}
+                  onStop={() => stopSetup(setup)}
+                />
+              )
+            )}
+          </div>
+        )}
+        {screen === "settings" && (
+          <Settings
+            login={auth.state === "in" ? auth.login : ""}
+            signedIn={signedIn}
+            platform={platform}
+            version={version}
+            root={snapshot?.root ?? "~/runners"}
+            updates={updates}
+            settingUp={batches.some((batch) => !batch.error)}
+            choice={choice}
+            onTheme={choose}
+            onSignIn={() => signIn("settings")}
+            onSignOut={() => void signOut()}
+            onClose={() => setScreen("runner")}
+          />
+        )}
+        {(screen === "runner" ||
+          (screen === "setup" && !setup) ||
+          (screen === "repo" && !showRepo)) &&
+          (runner ? (
+            <RunnerPage
+              key={runner.identity}
+              runner={runner}
               platform={platform}
               machine={machine}
-              used={used}
-              root={snapshot?.root ?? "~/runners"}
-              others={others()}
-              prefill={form.prefill}
-              onRegister={(batch) => openSetup(installs.add(batch))}
-              onCancel={() => setScreen("runner")}
+              others={others(runner.id)}
+              theme={theme}
+              signedIn={signedIn}
+              busy={busy.has(runner.id)}
+              action={busy.get(runner.id) ?? ""}
+              notice={notice}
+              onToggle={() => toggle(runner)}
+              onMode={(service) => setMode(runner, service)}
+              onRemove={() => askRemove(runner)}
+              onDuplicate={() => duplicate(runner)}
+              onAddLabel={(labels) =>
+                change(runner.id, "labels", () =>
+                  invoke("add_runner_labels", {
+                    id: runner.id,
+                    identity: runner.identity,
+                    labels,
+                  }),
+                )
+              }
+              onRemoveLabel={(label) =>
+                void change(runner.id, "labels", () =>
+                  invoke("remove_runner_label", {
+                    id: runner.id,
+                    identity: runner.identity,
+                    label,
+                  }),
+                )
+              }
+              onSignIn={() => signIn()}
+              onError={setError}
             />
           ) : (
-            setup && (
-              <SetupPage
-                batch={setup}
-                first={setup === batches.find((batch) => !batch.error)}
-                onRetry={() => installs.retry(setup.id)}
-                onEdit={() => editSetup(setup)}
-                onStop={() => stopSetup(setup)}
-              />
-            )
-          )}
-        </div>
-      )}
-      {screen === "settings" && (
-        <Settings
-          login={auth.state === "in" ? auth.login : ""}
-          signedIn={signedIn}
-          platform={platform}
-          version={version}
-          root={snapshot?.root ?? "~/runners"}
-          updates={updates}
-          settingUp={batches.some((batch) => !batch.error)}
-          choice={choice}
-          onTheme={choose}
-          onSignIn={() => signIn("settings")}
-          onSignOut={() => void signOut()}
-          onClose={() => setScreen("runner")}
-        />
-      )}
-      {(screen === "runner" ||
-        (screen === "setup" && !setup) ||
-        (screen === "repo" && !showRepo)) &&
-        (runner ? (
-          <RunnerPage
-            key={runner.id}
-            runner={runner}
-            platform={platform}
-            machine={machine}
-            others={others(runner.id)}
-            theme={theme}
-            signedIn={signedIn}
-            busy={!!busy}
-            action={busy?.id === runner.id ? busy.action : ""}
-            notice={notice}
-            onToggle={() => toggle(runner)}
-            onMode={(service) => setMode(runner, service)}
-            onRemove={() => askRemove(runner)}
-            onDuplicate={() => duplicate(runner)}
-            onAddLabel={(labels) =>
-              change(runner.id, "labels", () =>
-                invoke("add_runner_labels", { id: runner.id, labels }),
-              )
+            <main className="page page-runner scroll">
+              {notice}
+              {snapshot && !runners.length && (
+                <div className="empty">
+                  <h1 className="page-title">No runners yet</h1>
+                  <p className="body soft">
+                    Add one to run a repository’s GitHub Actions jobs on this
+                    computer.
+                  </p>
+                  <Button
+                    variant="primary"
+                    icon="plus"
+                    onClick={() => openForm()}
+                  >
+                    New runner
+                  </Button>
+                </div>
+              )}
+            </main>
+          ))}
+        {ask?.kind === "stop" && asked && (
+          <Dialog
+            title={`${ask.action === "destroy" ? "Remove" : ask.action === "stop" ? "Stop" : "Restart"} ${asked.id}?`}
+            cancel="Keep running"
+            confirm={
+              ask.action === "destroy"
+                ? "Remove runner"
+                : ask.action === "stop"
+                  ? "Stop anyway"
+                  : "Restart anyway"
             }
-            onRemoveLabel={(label) =>
-              void change(runner.id, "labels", () =>
-                invoke("remove_runner_label", { id: runner.id, label }),
-              )
-            }
-            onSignIn={() => signIn()}
-            onError={setError}
-          />
-        ) : (
-          <main className="page page-runner scroll">
-            {notice}
-            {snapshot && !runners.length && (
-              <div className="empty">
-                <h1 className="page-title">No runners yet</h1>
-                <p className="body soft">
-                  Add one to run a repository’s GitHub Actions jobs on this
-                  computer.
-                </p>
-                <Button
-                  variant="primary"
-                  icon="plus"
-                  onClick={() => openForm()}
-                >
-                  New runner
-                </Button>
-              </div>
+            busy={busy.has(asked.id)}
+            onCancel={dismiss}
+            onConfirm={() => void act(asked, ask.action, ask.warning)}
+          >
+            {ask.warning.job ? (
+              <>
+                It’s running <span className="code ink">{ask.warning.job}</span>
+                .{" "}
+              </>
+            ) : ask.warning.busy ? (
+              "GitHub reports this runner is busy. "
+            ) : (
+              "RunnerDeck couldn’t verify that this runner is idle. "
             )}
-          </main>
-        ))}
-      {ask?.kind === "stop" && asked && (
-        <Dialog
-          title={`${ask.action === "stop" ? "Stop" : "Restart"} ${asked.name}?`}
-          cancel="Keep running"
-          confirm={
-            ask.action === "stop"
-              ? "Stop and cancel job"
-              : "Restart and cancel job"
-          }
-          busy={!!busy}
-          onCancel={() => setAsk(undefined)}
-          onConfirm={() => void act(asked.id, ask.action)}
-        >
-          {asked.current_job ? (
-            <>
-              It’s running <span className="code ink">{asked.current_job}</span>
-              .{" "}
-            </>
-          ) : (
-            "Its job just finished. "
-          )}
-          {ask.action === "stop"
-            ? "Stopping now cancels a running job in GitHub."
-            : "Changing how it starts restarts the runner and cancels a running job."}
-        </Dialog>
-      )}
-      {ask?.kind === "remove" && asked && (
-        <Dialog
-          title={`Remove ${asked.name}?`}
-          confirm="Remove runner"
-          busy={!!busy}
-          disabled={typed !== asked.name}
-          onCancel={() => setAsk(undefined)}
-          onConfirm={() => void act(asked.id, "destroy")}
-        >
-          <div className="stack gap-5">
-            <span>
-              This unregisters it from GitHub and deletes its folder, including
-              job workspaces and logs. You can’t undo it.
-            </span>
-            <TextField
-              label={`Type ${asked.name} to confirm`}
-              mono
-              value={typed}
-              disabled={!!busy}
-              onChange={setTyped}
-            />
-          </div>
-        </Dialog>
-      )}
-    </div>
+            Continuing can cancel an active job.
+            {ask.action === "destroy" &&
+              " This permanently deletes the runner and its workspace."}
+          </Dialog>
+        )}
+        {ask?.kind === "remove" && asked && (
+          <Dialog
+            title={`Remove ${asked.id}?`}
+            confirm="Remove runner"
+            busy={busy.has(asked.id)}
+            disabled={typed !== asked.name}
+            onCancel={dismiss}
+            onConfirm={() => void act(asked, "destroy")}
+          >
+            <div className="stack gap-5">
+              <span>
+                This unregisters it from GitHub and deletes its folder,
+                including job workspaces and logs. You can’t undo it.
+              </span>
+              <TextField
+                label={`Type ${asked.name} to confirm`}
+                mono
+                value={typed}
+                disabled={busy.has(asked.id)}
+                onChange={setTyped}
+              />
+            </div>
+          </Dialog>
+        )}
+      </div>
+    </Session.Provider>
   );
 }

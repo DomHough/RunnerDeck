@@ -1,3 +1,4 @@
+import { useSession } from "./session";
 import React, { useEffect, useState } from "react";
 import { Button, Chip, Icon, TextField } from "./ui";
 import {
@@ -15,43 +16,54 @@ export type Workflows = {
   error: string;
   retry: () => void;
 };
-const cache = new Map<string, { at: number; items: Requirement[] }>();
 const FRESH = 60_000;
 
 export function useWorkflows(repo: string, signedIn: boolean): Workflows {
-  const [attempt, setAttempt] = useState(0);
+  const { workflows: cache } = useSession();
+  const [attempt, retry] = useState(0);
   const [result, setResult] = useState<{
     repo: string;
-    items?: Requirement[];
+    owner: typeof cache;
     error: string;
-  }>({ repo: "", error: "" });
+  }>();
   const wanted = signedIn ? repo : "";
   useEffect(() => {
     if (!wanted) return;
-    const known = cache.get(wanted);
-    if (known) setResult({ repo: wanted, items: known.items, error: "" });
-    if (known && Date.now() - known.at < FRESH) return;
-    let active = true;
-    invoke<Requirement[]>("workflow_requirements", { repo: wanted })
-      .then((items) => {
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function fetchWorkflows() {
+      try {
+        const items = await invoke<Requirement[]>("workflow_requirements", {
+          repo: wanted,
+        });
+        if (!live) return;
         cache.set(wanted, { at: Date.now(), items });
-        if (active) setResult({ repo: wanted, items, error: "" });
-      })
-      .catch((e) => {
-        if (active && !known) setResult({ repo: wanted, error: message(e) });
-      });
+        setResult({ repo: wanted, owner: cache, error: "" });
+      } catch (e) {
+        if (live) setResult({ repo: wanted, owner: cache, error: message(e) });
+      }
+      if (live) timer = setTimeout(fetchWorkflows, FRESH);
+    }
+    const remaining = (cache.get(wanted)?.at ?? 0) + FRESH - Date.now();
+    if (remaining > 0) timer = setTimeout(fetchWorkflows, remaining);
+    else void fetchWorkflows();
     return () => {
-      active = false;
+      live = false;
+      clearTimeout(timer);
     };
-  }, [wanted, attempt]);
-  const current = !!wanted && result.repo === wanted;
+  }, [wanted, attempt, cache]);
+  const items = cache.get(wanted)?.items;
+  const error =
+    result?.owner === cache && result.repo === wanted ? result.error : "";
   return {
-    items: current ? result.items : undefined,
-    loading: !!wanted && !current,
-    error: current ? result.error : "",
+    items,
+    loading: !!wanted && !items && !error,
+    error:
+      error && items ? "Showing previously loaded workflows. " + error : error,
     retry: () => {
-      setResult({ repo: "", error: "" });
-      setAttempt((old) => old + 1);
+      cache.delete(wanted);
+      setResult(undefined);
+      retry((n) => n + 1);
     },
   };
 }

@@ -1,14 +1,15 @@
+import { linkOf, useJob, useOutput } from "./job";
+import { useSession } from "./session";
 import { useEffect, useRef, useState } from "react";
 import {
   invoke,
   message,
   type Finished,
   type Job,
-  type JobLink,
   type Runner,
   type Step,
 } from "./api";
-import { Console } from "./console";
+import { Console } from "./runner-output";
 import type { Theme } from "./theme";
 import { join, time, took } from "./time";
 import { Button, Icon, RESULTS, Segmented } from "./ui";
@@ -89,63 +90,6 @@ function ago(from: string, now: number) {
   if (minutes < 1440) return relative.format(-Math.floor(minutes / 60), "hour");
   return relative.format(-Math.floor(minutes / 1440), "day");
 }
-/** The runner's current job, or its last one, as GitHub reports it. */
-function useJob(runner: Runner, wanted: boolean) {
-  const running = !!runner.current_job;
-  const last = runner.recent[runner.recent.length - 1] as Finished | undefined;
-  // A job keeps its start time when it finishes, so it is followed to the end.
-  const key = running
-    ? (runner.current_started ?? "")
-    : last
-      ? (last.started ?? last.at)
-      : "";
-  const linked = running || !!last?.link;
-  const [found, setFound] = useState<{ key: string; job: Job }>();
-  const [failure, setFailure] = useState({ key: "", error: "" });
-  const [attempt, setAttempt] = useState(0);
-  const isRunning = useRef(running);
-  isRunning.current = running;
-  useEffect(() => {
-    if (!wanted || !key || !linked) return;
-    let live = true;
-    let timer: ReturnType<typeof setTimeout>;
-    let misses = 0;
-    const look = async () => {
-      let wait = 4000;
-      try {
-        const job = await invoke<Job | null>("runner_job", {
-          id: runner.id,
-          running: isRunning.current,
-        });
-        if (!live) return;
-        setFailure({ key: "", error: "" });
-        if (job) {
-          setFound({ key, job });
-          if (job.status === "completed") return;
-        } else wait = Math.min(20_000, 3000 * ++misses);
-      } catch (e) {
-        if (!live) return;
-        setFailure({ key, error: message(e) });
-        wait = 20_000;
-      }
-      timer = setTimeout(look, wait);
-    };
-    void look();
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [runner.id, key, linked, wanted, attempt]);
-  return {
-    job: found && found.key === key ? found.job : undefined,
-    error: failure.key === key ? failure.error : "",
-    retry: () => {
-      setFailure({ key: "", error: "" });
-      setAttempt((old) => old + 1);
-    },
-  };
-}
-
 const markOf = (step: Step): Mark =>
   step.status === "in_progress"
     ? "now"
@@ -156,54 +100,6 @@ const markOf = (step: Step): Mark =>
         : step.conclusion === "failure" || step.conclusion === "timed_out"
           ? "fail"
           : "skip";
-const linkOf = (job: Job): JobLink => ({
-  url: job.html_url,
-  workflow: job.workflow_name ?? "",
-  branch: job.head_branch ?? "",
-  queued: job.created_at,
-});
-
-/** The output of one step: nearly live while the job runs, from GitHub once it has ended. */
-function useOutput(runner: string, job: Job, step: Step | undefined) {
-  const ended = job.status === "completed";
-  const key = step ? `${job.html_url}#${step.number}` : "";
-  const [output, setOutput] = useState({ key: "", text: "" });
-  const [failed, setFailed] = useState(false);
-  const from = step?.started_at ?? "";
-  const to = step?.completed_at ?? null;
-  useEffect(() => {
-    if (!key || !from) return;
-    let live = true;
-    let timer: ReturnType<typeof setTimeout>;
-    let tries = 0;
-    setFailed(false);
-    const read = async () => {
-      let text = "";
-      try {
-        text = await invoke<string>("step_output", {
-          id: runner,
-          from,
-          to,
-          link: ended ? linkOf(job) : null,
-        });
-      } catch {
-        // GitHub can take a moment to have the log of a job that just ended.
-      }
-      if (!live) return;
-      if (text) setOutput({ key, text });
-      if (!ended) timer = setTimeout(read, 1500);
-      else if (!text && ++tries < 6) timer = setTimeout(read, 5000);
-      else if (!text) setFailed(true);
-    };
-    void read();
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [runner, key, from, to, ended]);
-  return { text: output.key === key ? output.text : "", failed };
-}
-
 function StepOutput({
   name,
   text,
@@ -380,8 +276,8 @@ function History({
   const days: { day: string; jobs: Finished[] }[] = [];
   for (const job of [...runner.recent].reverse()) {
     const day = dayOf(job.at, now);
-    if (days[days.length - 1]?.day === day)
-      days[days.length - 1].jobs.push(job);
+    const last = days.at(-1);
+    if (last?.day === day) last.jobs.push(job);
     else days.push({ day, jobs: [job] });
   }
   if (!days.length)
@@ -458,32 +354,32 @@ function History({
 }
 
 type Tab = "job" | "history" | "output";
-// Runners whose older jobs were looked up since RunnerDeck started, up to which job.
-const lookedUp = new Map<string, string>();
 /** Finds jobs on GitHub that finished while RunnerDeck wasn't there to see them. */
 export function useHistoryLinks(runners: Runner[], signedIn: boolean) {
+  const { history: lookedUp } = useSession();
   const wanted = runners.flatMap((runner) => {
     const last = runner.recent[runner.recent.length - 1] as
       Finished | undefined;
-    const before = lookedUp.get(runner.id);
+    const before = lookedUp.get(runner.identity);
     // Once for what is already there, then only for a new job that was missed.
     return !last ||
       runner.recent.every((job) => job.link) ||
       before === last.at ||
       (before && last.link)
       ? []
-      : [{ id: runner.id, at: last.at }];
+      : [{ id: runner.id, identity: runner.identity, at: last.at }];
   });
+  const jobs = JSON.stringify(wanted);
   useEffect(() => {
-    if (!signedIn || !wanted.length) return;
+    if (!signedIn || jobs === "[]") return;
     const timer = setTimeout(() => {
-      for (const { id, at } of wanted) {
-        lookedUp.set(id, at);
-        invoke("link_history", { id }).catch(() => lookedUp.delete(id));
+      for (const { id, identity, at } of JSON.parse(jobs) as typeof wanted) {
+        lookedUp.set(identity, at);
+        invoke("link_history", { id }).catch(() => lookedUp.delete(identity));
       }
     }, 1500);
     return () => clearTimeout(timer);
-  }, [signedIn, JSON.stringify(wanted)]);
+  }, [signedIn, jobs, lookedUp]);
 }
 
 export function Activity({

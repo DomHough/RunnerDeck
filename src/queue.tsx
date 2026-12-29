@@ -1,3 +1,4 @@
+import type { AccountSession } from "./session";
 import { useEffect, useState } from "react";
 import {
   invoke,
@@ -24,7 +25,7 @@ export type QueueState = {
 /** Keeps an eye on waiting jobs: closely while the page is open, now and then for the sidebar's count. */
 export function useQueue(
   runners: Runner[],
-  signedIn: boolean,
+  session: AccountSession,
   open: boolean,
 ): QueueState {
   const repos = [
@@ -37,13 +38,17 @@ export function useQueue(
     .sort()
     .join("\n");
   const [state, setState] = useState({ repos: "", error: "" } as {
+    session?: AccountSession;
     repos: string;
     queue?: JobQueue;
     error: string;
   });
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    if (!signedIn || !repos) return;
+    if (!session.login || !repos) {
+      setState({ repos: "", error: "" });
+      return;
+    }
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     const look = async () => {
@@ -53,9 +58,9 @@ export function useQueue(
           repos: repos.split("\n"),
         });
         requests = queue.requests;
-        if (live) setState({ repos, queue, error: "" });
+        if (live) setState({ session, repos, queue, error: "" });
       } catch (e) {
-        if (live) setState((old) => ({ ...old, repos, error: message(e) }));
+        if (live) setState({ session, repos, error: message(e) });
       }
       // GitHub allows 5,000 requests an hour, and following a job needs some of them.
       const wait = open
@@ -68,8 +73,8 @@ export function useQueue(
       live = false;
       clearTimeout(timer);
     };
-  }, [repos, signedIn, open, attempt]);
-  const current = signedIn && state.repos === repos;
+  }, [repos, session, open, attempt]);
+  const current = state.session === session && state.repos === repos;
   return {
     queue: !repos
       ? { jobs: [], failed: [], requests: 0 }
@@ -87,7 +92,7 @@ type Entry = {
   job: Waiting;
   say: string;
   stuck: boolean;
-  fix?: Fix;
+  fix?: Fix & { id: string };
   /** The one busy runner this waits for, when no other could take it. */
   only?: Runner;
 };
@@ -103,7 +108,7 @@ export type QueueContext = {
   runners: Runner[];
   pending: Pending[];
   machine: string[];
-  busy: boolean;
+  busy: ReadonlyMap<string, string>;
   onStart: (runner: Runner) => void;
   onAddLabels: (runner: Runner, labels: string[]) => void;
 };
@@ -148,21 +153,26 @@ function sort(
       say: `Waiting for ${either(up.map((r) => r.name))}`,
       only: able.length === 1 && !soon.length ? up[0] : undefined,
     };
-  if (soon.length)
+  if (soon[0])
     return {
       job,
       stuck: false,
       say: `Waiting for ${soon[0].name} to be set up`,
     };
-  if (able.length)
+  const first = able[0];
+  if (first)
     return {
       job,
       stuck: true,
       say:
         able.length === 1
-          ? `${able[0].name} is stopped`
+          ? `${first.name} is stopped`
           : `${able.length} runners could take it, but they’re stopped`,
-      fix: { label: `Start ${able[0].name}`, run: () => onStart(able[0]) },
+      fix: {
+        id: first.id,
+        label: `Start ${first.name}`,
+        run: () => onStart(first),
+      },
     };
   // The runner that is closest to having every label, and running if two are as close.
   const near = here
@@ -187,6 +197,7 @@ function sort(
       ? `No runner has every label. ${runner.name} lacks the ${labels}`
       : `No runner has the ${labels}`,
     fix: {
+      id: runner.id,
       label: `Add to ${runner.name}`,
       run: () => onAddLabels(runner, missing),
     },
@@ -271,7 +282,7 @@ export function QueueRow({
   onOpen,
 }: {
   entry: Entry;
-  busy: boolean;
+  busy: ReadonlyMap<string, string>;
   now: number;
   onOpen: (url: string) => void;
 }) {
@@ -290,7 +301,7 @@ export function QueueRow({
       from={join(job.link.workflow, job.link.branch, job.repo)}
       say={say}
       fix={fix}
-      fixDisabled={busy}
+      fixDisabled={fix && busy.has(fix.id)}
       time={took(job.since, now)}
       url={job.link.url}
       onOpen={onOpen}

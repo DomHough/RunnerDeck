@@ -27,7 +27,7 @@ function typical(values: (number | undefined)[]) {
   const known = values
     .filter((value): value is number => value !== undefined)
     .sort((a, b) => a - b);
-  return known.length ? span(known[Math.floor(known.length / 2)]) : "–";
+  return known.length ? span(known[Math.floor(known.length / 2)]!) : "–";
 }
 const length = (job: Finished) => between(job.started, job.at);
 const and = (names: string[]) =>
@@ -72,7 +72,7 @@ function flowsOf(
           ? machineWords(near.wrong)
           : `Missing ${and(near.missing)}`;
     }
-    const { name } = sets[0];
+    const { name } = sets[0]!;
     return {
       name: name === `.github/workflows/${file}` ? file : name,
       file,
@@ -268,6 +268,11 @@ export function RepoPage({
         <section className="queue-part">
           <div className="queue-title">
             <h2 className="heading">Workflows</h2>
+            {signedIn && (
+              <Button onClick={workflows.retry} busy={workflows.loading}>
+                Refresh
+              </Button>
+            )}
             <span className="small soft wrap" role="status">
               {!signedIn
                 ? "Connect GitHub to see which runners can take them."
