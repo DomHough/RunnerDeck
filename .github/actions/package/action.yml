@@ -22,7 +22,8 @@ runs:
     - uses: actions/setup-node@v4
       with:
         node-version: 22
-        cache: npm
+        # A self-hosted machine keeps npm's own cache. Sending it to GitHub and back takes minutes.
+        cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
     - name: Install Linux dependencies
       if: runner.os == 'Linux'
       shell: bash
