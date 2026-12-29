@@ -2,11 +2,24 @@
 
 Run GitHub Actions jobs on your own Mac, Windows PC or Linux desktop. RunnerDeck installs GitHub’s official self-hosted runner, registers it with a repository and shows you what it’s doing. Manage several runners from one window, see why a job is waiting and follow a build down to the current step.
 
-[Download the latest release](https://github.com/DomHough/RunnerDeck/releases/latest) · [Requirements](#requirements) · [Install](#install) · [Set up a runner](#set-up-a-runner) · [Run a test job](#run-a-test-job) · [Troubleshooting](#troubleshooting)
+[Download the latest release](https://github.com/DomHough/RunnerDeck/releases/latest) · [Why RunnerDeck?](#why-runnerdeck) · [Requirements](#requirements) · [Install](#install) · [Set up a runner](#set-up-a-runner) · [Run a test job](#run-a-test-job) · [Troubleshooting](#troubleshooting)
 
 ![RunnerDeck showing four runners for a repository, one job waiting, and completion and failure counts by workflow](docs/images/repository.png)
 
 *Screenshots show the RunnerDeck interface with sample repositories and jobs.*
+
+## Why RunnerDeck?
+
+One runner is straightforward to [set up by hand](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners). The work adds up when you need several on the same computer, especially when a build is queued and you're trying to work out which runner can take it.
+
+| Task | Manual setup and management | With RunnerDeck |
+| --- | --- | --- |
+| Register a runner | Download and extract the package, then run the configuration script with a repository URL and a temporary token. | Choose a repository, labels and startup mode. RunnerDeck downloads, verifies and registers GitHub’s official runner. |
+| Add capacity | Prepare a separate folder and repeat registration for each runner. | Select **Duplicate** to reuse settings or create up to 10 runners at once. Each gets its own workspace and shares the machine’s resources. |
+| Diagnose a queued job | Compare the workflow’s `runs-on` labels with each runner’s labels and status. | Open **Queue** to see which local runners match, which are stopped and which labels are missing. |
+| Investigate a failed build | Switch between the job on GitHub and the runner’s local logs. | Select a runner to inspect job steps, recent history and local output in one window. |
+
+For example, if a job requests `[self-hosted, macOS, ARM64]`, an idle Intel Mac won’t match. **Queue** can show you that the matching Apple silicon runner is stopped, so you know which one to start. GitHub still decides where the job runs.
 
 ## Requirements
 
