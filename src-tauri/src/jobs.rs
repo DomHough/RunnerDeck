@@ -1,17 +1,32 @@
 //! Job activity read from the runner's own log lines.
+use super::activity::Link;
 use serde::{Deserialize, Serialize};
 
-const KEEP: usize = 24;
+const KEEP: usize = 100;
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Finished {
     pub at: String,
     pub name: String,
     pub result: String,
+    #[serde(default)]
+    pub started: Option<String>,
+    #[serde(default)]
+    pub link: Option<Link>,
+}
+impl Finished {
+    /// Tells jobs of one runner apart. A job keeps it when it finishes.
+    pub fn key(&self) -> &str {
+        self.started.as_deref().unwrap_or(&self.at)
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct History {
     pub current: Option<String>,
+    #[serde(default)]
+    pub started: Option<String>,
+    #[serde(default)]
+    pub link: Option<Link>,
     pub recent: Vec<Finished>,
 }
 #[derive(Debug, PartialEq)]
@@ -63,13 +78,30 @@ fn finished(line: &str, diagnostics: bool) -> Option<Event> {
 }
 
 impl History {
+    pub fn clear_current(&mut self) {
+        self.current = None;
+        self.started = None;
+        self.link = None;
+    }
+    /// Notes where a job is on GitHub, whether it is still running or finished meanwhile.
+    pub fn set_link(&mut self, key: &str, link: Link) {
+        if self.started.as_deref() == Some(key) {
+            self.link = Some(link);
+        } else if let Some(job) = self.recent.iter_mut().rev().find(|job| job.key() == key) {
+            job.link = Some(link);
+        }
+    }
     /// Events can come from several files, so they are put in time order first.
     pub fn apply(&mut self, mut events: Vec<(String, Event)>) {
         events.sort_by(|a, b| a.0.cmp(&b.0));
         for (at, event) in events {
             match event {
-                Event::Listening => self.current = None,
-                Event::Started(name) => self.current = Some(name),
+                Event::Listening => self.clear_current(),
+                Event::Started(name) => {
+                    self.clear_current();
+                    self.current = Some(name);
+                    self.started = Some(at);
+                }
                 Event::Finished { name, result } => {
                     let started = self.current.take();
                     let name = if name.is_empty() {
@@ -77,7 +109,13 @@ impl History {
                     } else {
                         name
                     };
-                    self.recent.push(Finished { at, name, result });
+                    self.recent.push(Finished {
+                        at,
+                        name,
+                        result,
+                        started: self.started.take(),
+                        link: self.link.take(),
+                    });
                 }
             }
         }
@@ -124,9 +162,40 @@ mod tests {
             [Finished {
                 at: "2026-12-29 08:05:31Z".into(),
                 name: "build".into(),
-                result: "Succeeded".into()
+                result: "Succeeded".into(),
+                started: Some("2026-12-29 08:04:31Z".into()),
+                link: None,
             }]
         );
+    }
+
+    #[test]
+    fn a_link_stays_with_its_job() {
+        let link = |id: u32| Link {
+            url: format!("https://github.com/o/r/actions/runs/1/job/{id}"),
+            workflow: "CI".into(),
+            branch: "main".into(),
+        };
+        let mut history = History::default();
+        let read = |history: &mut History, line: &str| {
+            history.apply(parse(line, false).into_iter().collect())
+        };
+        read(&mut history, "2026-12-29 08:00:00Z: Running job: a");
+        history.set_link("2026-12-29 08:00:00Z", link(1));
+        read(
+            &mut history,
+            "2026-12-29 08:01:00Z: Job a completed with result: Succeeded",
+        );
+        read(&mut history, "2026-12-29 08:02:00Z: Running job: b");
+        assert_eq!(history.link, None);
+        read(
+            &mut history,
+            "2026-12-29 08:03:00Z: Job b completed with result: Failed",
+        );
+        // GitHub answered only after the job had finished.
+        history.set_link("2026-12-29 08:02:00Z", link(2));
+        let links: Vec<_> = history.recent.iter().map(|job| job.link.clone()).collect();
+        assert_eq!(links, [Some(link(1)), Some(link(2))]);
     }
 
     #[test]
@@ -134,13 +203,15 @@ mod tests {
         let mut history = History::default();
         let done = |minute: u32| {
             let line = format!(
-                "2026-12-29 08:{minute:02}:00Z: Job j{minute} completed with result: Succeeded"
+                "2026-12-29 {:02}:{:02}:00Z: Job j{minute} completed with result: Succeeded",
+                minute / 60,
+                minute % 60
             );
             parse(&line, false).unwrap()
         };
-        history.apply((0..30).rev().map(done).collect());
+        history.apply((0..110).rev().map(done).collect());
         assert_eq!(history.recent.len(), KEEP);
-        assert_eq!(history.recent[0].name, "j6");
-        assert_eq!(history.recent[KEEP - 1].name, "j29");
+        assert_eq!(history.recent[0].name, "j10");
+        assert_eq!(history.recent[KEEP - 1].name, "j109");
     }
 }

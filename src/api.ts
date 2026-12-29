@@ -1,6 +1,33 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type Finished = { at: string; name: string; result: string };
+/** Where a job is on GitHub. */
+export type JobLink = { url: string; workflow: string; branch: string };
+export type Finished = {
+  at: string;
+  name: string;
+  result: string;
+  started: string | null;
+  link: JobLink | null;
+};
+export type Step = {
+  number: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+};
+export type Job = {
+  name: string;
+  status: string;
+  conclusion: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  html_url: string;
+  workflow_name: string | null;
+  head_branch: string | null;
+  steps: Step[];
+};
 export type Runner = {
   id: string;
   repo: string;
@@ -11,6 +38,8 @@ export type Runner = {
   running: boolean;
   jobs: number;
   current_job: string | null;
+  current_started: string | null;
+  current_link: JobLink | null;
   recent: Finished[];
   registered: boolean;
 };
@@ -21,8 +50,9 @@ export type Registration = {
   labels: string;
   service: boolean;
 };
-/** Runners being set up from one form, one after another. */
+/** Runners registered from one form. They are set up in the background, one after another. */
 export type Batch = Omit<Registration, "name"> & {
+  id: number;
   names: string[];
   /** How many are finished. The next one is under way, or stopped with `error`. */
   done: number;

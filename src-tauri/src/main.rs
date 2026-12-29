@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod activity;
 mod github;
 mod jobs;
 mod platform;
@@ -10,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -24,6 +25,10 @@ const META: &str = ".runnerdeck.json";
 const OUTPUT: &str = "runnerdeck.log";
 const RELEASE_REPO: &str = "DomHough/RunnerDeck";
 static LOCK: Mutex<()> = Mutex::new(());
+/// Setting up a runner takes minutes, so it runs outside `LOCK`, one at a time under this.
+static SETUP: Mutex<()> = Mutex::new(());
+/// Folders being set up. Nothing else may read or change them until they are ready.
+static SETTING_UP: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -57,6 +62,8 @@ struct RunnerView {
     running: bool,
     jobs: u64,
     current_job: Option<String>,
+    current_started: Option<String>,
+    current_link: Option<activity::Link>,
     recent: Vec<jobs::Finished>,
     registered: bool,
 }
@@ -409,6 +416,8 @@ fn view(dir: &Path, mut runner: Runner) -> Result<RunnerView> {
         service,
         running,
         jobs,
+        current_started: history.started.filter(|_| running),
+        current_link: history.link.filter(|_| running),
         current_job: history.current.filter(|_| running),
         recent: history.recent,
         registered: dir.join(".runner").is_file(),
@@ -434,7 +443,7 @@ fn discover() -> Result<Snapshot> {
     for owner in children(&base) {
         for repo in children(&owner) {
             for dir in children(&repo) {
-                if safe_location(&dir).is_err() {
+                if safe_location(&dir).is_err() || is_setting_up(&dir) {
                     continue;
                 }
                 if !dir.join(META).exists() && dir.join(".runner").exists() {
@@ -527,8 +536,10 @@ fn stop(dir: &Path, runner: &mut Runner) -> Result<()> {
         }
     }
     runner.pid = None;
+    // What the runner logged about the job it was stopped in, before that job is let go.
+    let _ = count_jobs(dir, runner);
     if let Some(history) = &mut runner.history {
-        history.current = None;
+        history.clear_current();
     }
     save(dir, runner)
 }
@@ -697,7 +708,31 @@ fn validate_labels(labels: &str) -> Result<()> {
     }
     Ok(())
 }
+fn folder_key(dir: &Path) -> String {
+    dir.to_string_lossy().to_lowercase()
+}
+fn is_setting_up(dir: &Path) -> bool {
+    SETTING_UP
+        .lock()
+        .is_ok_and(|folders| folders.contains(&folder_key(dir)))
+}
+struct SettingUp(String);
+impl SettingUp {
+    fn begin(dir: &Path) -> Result<Self> {
+        let key = folder_key(dir);
+        SETTING_UP.lock().map_err(err)?.insert(key.clone());
+        Ok(Self(key))
+    }
+}
+impl Drop for SettingUp {
+    fn drop(&mut self) {
+        if let Ok(mut folders) = SETTING_UP.lock() {
+            folders.remove(&self.0);
+        }
+    }
+}
 fn register(input: Registration) -> Result<RunnerView> {
+    let _one_at_a_time = SETUP.lock().map_err(err)?;
     let repo = input.repo.trim().to_owned();
     let name = input.name.trim().to_owned();
     let dir = location(&repo, &name)?;
@@ -774,6 +809,7 @@ fn register(input: Registration) -> Result<RunnerView> {
         return Err("GitHub did not provide a checksum".into());
     }
     fs::create_dir_all(dir.parent().unwrap()).map_err(err)?;
+    let _setting_up = SettingUp::begin(&dir)?;
     fs::create_dir(&dir).map_err(err)?;
     platform::restrict(&dir, 0o700)?;
     let mut runner = Runner {
@@ -884,6 +920,77 @@ fn sync_runner_labels(id: &str) -> Result<()> {
     runner.labels = labels;
     save(&dir, &runner)
 }
+/// The job a runner is on, or else its last one. These requests run outside the lock too.
+fn runner_job_impl(id: &str, running: bool) -> Result<Option<activity::Job>> {
+    let dir = parse_id(id)?;
+    let runner = load(&dir)?;
+    let mut history = runner.history.unwrap_or_default();
+    if !running {
+        // Left over from a runner that ended without saying so.
+        history.clear_current();
+    }
+    let last = history.recent.last();
+    let (key, link) = match (&history.current, &history.started, last) {
+        (Some(_), Some(started), _) => (started.as_str(), &history.link),
+        (_, _, Some(last)) => (last.key(), &last.link),
+        _ => return Ok(None),
+    };
+    if let Some(link) = link {
+        return activity::fetch(&runner.repo, link).map(Some);
+    }
+    if history.current.is_none() {
+        return Ok(None);
+    }
+    let known: Vec<_> = history
+        .recent
+        .iter()
+        .filter_map(|job| job.link.as_ref())
+        .collect();
+    let job = activity::find_running(&runner.repo, &runner.name, &known)?;
+    if let Some(job) = &job {
+        // If something else holds the lock, the next look finds the job again.
+        if let Ok(_guard) = LOCK.try_lock() {
+            let mut runner = load(&dir)?;
+            if let Some(history) = &mut runner.history {
+                history.set_link(key, job.link());
+            }
+            save(&dir, &runner)?;
+        }
+    }
+    Ok(job)
+}
+/// Finds jobs on GitHub that finished while RunnerDeck wasn't there to see them.
+fn link_history_impl(id: &str) -> Result<()> {
+    let dir = parse_id(id)?;
+    let runner = load(&dir)?;
+    let unlinked = |history: &jobs::History| history.recent.iter().any(|job| job.link.is_none());
+    if !runner.history.as_ref().is_some_and(unlinked) {
+        return Ok(());
+    }
+    let found = activity::finished(&runner.repo, &runner.name)?;
+    let _guard = LOCK.lock().map_err(err)?;
+    let mut runner = load(&dir)?;
+    let Some(history) = &mut runner.history else {
+        return Ok(());
+    };
+    let mut taken: Vec<String> = history
+        .recent
+        .iter()
+        .filter_map(|job| Some(job.link.as_ref()?.url.clone()))
+        .collect();
+    for job in history.recent.iter_mut().rev() {
+        if job.link.is_some() {
+            continue;
+        }
+        if let Some(found) = activity::ended_at(&found, &job.at, &taken) {
+            let link = found.link();
+            taken.push(link.url.clone());
+            job.link = Some(link);
+            job.started = job.started.take().or_else(|| found.started());
+        }
+    }
+    save(&dir, &runner)
+}
 /// The labels GitHub's runner gives itself on this machine when it registers.
 fn default_labels() -> [&'static str; 3] {
     [
@@ -903,6 +1010,9 @@ fn default_labels() -> [&'static str; 3] {
 }
 fn change(id: &str, action: &str) -> Result<()> {
     let dir = parse_id(id)?;
+    if is_setting_up(&dir) {
+        return Err("This runner is still being set up".into());
+    }
     let mut runner = load(&dir)?;
     match action {
         "start" => start(&dir, &mut runner),
@@ -982,7 +1092,9 @@ async fn snapshot() -> Result<Snapshot> {
 }
 #[tauri::command]
 async fn register_runner(input: Registration) -> Result<RunnerView> {
-    background(move || register(input)).await
+    tauri::async_runtime::spawn_blocking(move || register(input))
+        .await
+        .map_err(err)?
 }
 #[tauri::command]
 async fn list_repositories() -> Result<Vec<String>> {
@@ -1009,6 +1121,43 @@ async fn workflow_requirements(repo: String) -> Result<Vec<workflows::Requiremen
     tauri::async_runtime::spawn_blocking(move || workflows::requirements(&repo))
         .await
         .map_err(err)?
+}
+#[tauri::command]
+async fn runner_job(id: String, running: bool) -> Result<Option<activity::Job>> {
+    tauri::async_runtime::spawn_blocking(move || runner_job_impl(&id, running))
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+async fn link_history(id: String) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || link_history_impl(&id))
+        .await
+        .map_err(err)?
+}
+/// `link` is given once the job has ended, when GitHub has its log and the runner no longer does.
+#[tauri::command]
+async fn step_output(
+    id: String,
+    from: String,
+    to: Option<String>,
+    link: Option<activity::Link>,
+) -> Result<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = parse_id(&id)?;
+        match link {
+            Some(link) => activity::github_output(&load(&dir)?.repo, &link, &from, to.as_deref()),
+            None => activity::local_output(&dir, &from, to.as_deref()),
+        }
+    })
+    .await
+    .map_err(err)?
+}
+#[tauri::command]
+fn open_job(url: String) -> Result<()> {
+    if !activity::is_job_url(&url) {
+        return Err("Invalid job address".into());
+    }
+    platform::open_url(&url)
 }
 #[tauri::command]
 fn machine_labels() -> [&'static str; 3] {
@@ -1106,6 +1255,10 @@ fn main() {
             sync_labels,
             workflow_requirements,
             machine_labels,
+            runner_job,
+            link_history,
+            step_output,
+            open_job,
             runner_action,
             logs,
             auth_status,
@@ -1183,6 +1336,17 @@ mod tests {
         assert_eq!(results(&runner), ["Succeeded", "Failed"]);
         assert_eq!(runner.counts.values().map(|c| c.jobs).sum::<u64>(), 2);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folders_are_left_alone_only_while_set_up() {
+        let dir = Path::new("/runners/Octo/web/web-01");
+        let guard = SettingUp::begin(dir).unwrap();
+        // Folder names keep the case they were first created with.
+        assert!(is_setting_up(Path::new("/runners/octo/web/web-01")));
+        assert!(!is_setting_up(Path::new("/runners/octo/web/web-02")));
+        drop(guard);
+        assert!(!is_setting_up(dir));
     }
 
     #[test]

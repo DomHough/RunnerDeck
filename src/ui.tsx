@@ -24,6 +24,7 @@ const PATHS = {
   check: ["M3.5 8.5l3 3 6-7"],
   close: ["M4 4l8 8", "M12 4l-8 8"],
   down: ["M4 6.5l4 4 4-4"],
+  right: ["M6.5 4l4 4-4 4"],
   external: ["M9 3h4v4", "M13 3 7.5 8.5", "M11 9.5V13H3V5h3.5"],
   warning: ["M8 2.8 14 13H2z", "M8 6.8v2.4", "M8 11.2v.1"],
   clear: ["M3 4h10", "M3 8h6", "M3 12h4", "M10.5 9.5l3 3", "M13.5 9.5l-3 3"],
@@ -247,6 +248,50 @@ export function RunnerRow({
   );
 }
 
+const PENDING = {
+  installing: "Installing",
+  waiting: "Waiting to install",
+  failed: "Setup failed",
+  held: "Not installed",
+};
+/** A runner that is still being set up. It can't be started or stopped yet. */
+export function PendingRow({
+  name,
+  state,
+  selected,
+  onSelect,
+}: {
+  name: string;
+  state: keyof typeof PENDING;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  return (
+    <div className={cx("rd-row", selected && "rd-row-on")}>
+      <button
+        type="button"
+        className="rd-row-main"
+        aria-current={selected || undefined}
+        onClick={onSelect}
+      >
+        {state === "installing" ? (
+          <span className="rd-spin pending-mark" aria-hidden />
+        ) : state === "failed" ? (
+          <span className="pending-mark step-failed">
+            <Icon name="warning" size={14} />
+          </span>
+        ) : (
+          <Glyph state="stopped" />
+        )}
+        <span className="rd-row-text">
+          <span className="rd-row-name">{name}</span>
+          <span className="rd-row-sub">{PENDING[state]}</span>
+        </span>
+      </button>
+    </div>
+  );
+}
+
 export function Segmented<T extends string>({
   label,
   options,
@@ -407,7 +452,7 @@ export function Chip({
   );
 }
 
-const RESULTS: Record<string, "ok" | "fail" | "cancel"> = {
+export const RESULTS: Record<string, "ok" | "fail" | "cancel"> = {
   Succeeded: "ok",
   SucceededWithIssues: "ok",
   Failed: "fail",

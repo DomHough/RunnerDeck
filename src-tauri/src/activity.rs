@@ -1,0 +1,407 @@
+//! What a runner's job is doing on GitHub, and the output of its steps.
+use super::{err, github, repo_parts, Result};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use std::{
+    cmp::Reverse,
+    fs,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
+
+const TAIL: u64 = 512 * 1024;
+const KEEP_LINES: usize = 400;
+
+/// Where a job is on GitHub.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Link {
+    pub url: String,
+    pub workflow: String,
+    pub branch: String,
+}
+impl Link {
+    fn job_id(&self) -> Option<u64> {
+        self.url.rsplit_once("/job/")?.1.parse().ok()
+    }
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Step {
+    number: u64,
+    name: String,
+    status: String,
+    conclusion: Option<String>,
+    started_at: Option<String>,
+    completed_at: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Job {
+    name: String,
+    runner_name: Option<String>,
+    status: String,
+    conclusion: Option<String>,
+    started_at: Option<String>,
+    completed_at: Option<String>,
+    html_url: String,
+    workflow_name: Option<String>,
+    head_branch: Option<String>,
+    #[serde(default)]
+    steps: Vec<Step>,
+}
+impl Job {
+    pub fn link(&self) -> Link {
+        Link {
+            url: self.html_url.clone(),
+            workflow: self.workflow_name.clone().unwrap_or_default(),
+            branch: self.head_branch.clone().unwrap_or_default(),
+        }
+    }
+    fn ran_on(&self, runner: &str) -> bool {
+        self.runner_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(runner))
+    }
+}
+
+pub fn fetch(repo: &str, link: &Link) -> Result<Job> {
+    repo_parts(repo)?;
+    let id = link.job_id().ok_or("Invalid job address")?;
+    let job = github::api(Method::GET, &format!("repos/{repo}/actions/jobs/{id}"))?;
+    serde_json::from_value(job).map_err(err)
+}
+fn runs(repo: &str, query: &str) -> Result<Vec<u64>> {
+    repo_parts(repo)?;
+    let list = github::api(Method::GET, &format!("repos/{repo}/actions/runs?{query}"))?;
+    Ok(list["workflow_runs"]
+        .as_array()
+        .ok_or("Invalid GitHub workflow runs response")?
+        .iter()
+        .filter_map(|run| run["id"].as_u64())
+        .collect())
+}
+fn jobs_of(repo: &str, run: u64) -> Result<Vec<Job>> {
+    let mut jobs = Vec::new();
+    for page in 1..=5 {
+        let list = github::api(
+            Method::GET,
+            &format!("repos/{repo}/actions/runs/{run}/jobs?per_page=100&page={page}"),
+        )?;
+        let found: Vec<Job> = serde_json::from_value(list["jobs"].clone()).map_err(err)?;
+        let last = found.len() < 100;
+        jobs.extend(found);
+        if last {
+            break;
+        }
+    }
+    Ok(jobs)
+}
+/// Looks through runs a few at a time, newest first, until `found` has what it needs.
+fn search(repo: &str, runs: &[u64], mut found: impl FnMut(Vec<Job>) -> bool) -> Result<()> {
+    for batch in runs.chunks(6) {
+        let results: Vec<Result<Vec<Job>>> = std::thread::scope(|scope| {
+            let reads: Vec<_> = batch
+                .iter()
+                .map(|run| scope.spawn(move || jobs_of(repo, *run)))
+                .collect();
+            reads
+                .into_iter()
+                .map(|read| read.join().unwrap_or(Err("Could not read jobs".into())))
+                .collect()
+        });
+        for jobs in results {
+            if found(jobs?) {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+/// The job a runner is on now. `known` are its earlier jobs, which GitHub can still list for a moment.
+pub fn find_running(repo: &str, runner: &str, known: &[&Link]) -> Result<Option<Job>> {
+    let mut running = None;
+    let runs = runs(repo, "status=in_progress&per_page=30")?;
+    search(repo, &runs, |jobs| {
+        running = jobs.into_iter().find(|job| {
+            job.status == "in_progress"
+                && job.ran_on(runner)
+                && !known.iter().any(|link| link.url == job.html_url)
+        });
+        running.is_some()
+    })?;
+    Ok(running)
+}
+/// Jobs this runner finished in the repository's latest runs.
+pub fn finished(repo: &str, runner: &str) -> Result<Vec<Job>> {
+    let mut all = Vec::new();
+    let runs = runs(repo, "per_page=40")?;
+    search(repo, &runs, |jobs| {
+        all.extend(
+            jobs.into_iter()
+                .filter(|job| job.completed_at.is_some() && job.ran_on(runner)),
+        );
+        false
+    })?;
+    Ok(all)
+}
+/// The runner's log has no job address, so a finished job is recognised by when it ended.
+pub fn ended_at<'a>(jobs: &'a [Job], at: &str, taken: &[String]) -> Option<&'a Job> {
+    const CLOSE: i64 = 120;
+    let at = seconds(at)?;
+    jobs.iter()
+        .filter(|job| !taken.contains(&job.html_url))
+        .filter_map(|job| {
+            let away = (seconds(job.completed_at.as_deref()?)? - at).abs();
+            (away <= CLOSE).then_some((away, job))
+        })
+        .min_by_key(|(away, _)| *away)
+        .map(|(_, job)| job)
+}
+impl Job {
+    /// When it started, written the way the runner's log writes it.
+    pub fn started(&self) -> Option<String> {
+        Some(self.started_at.as_ref()?.replace('T', " "))
+    }
+}
+/// Seconds since 1970 for `2026-12-29T08:04:31Z`, with a `T` or a space.
+fn seconds(text: &str) -> Option<i64> {
+    let part = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
+    let (year, month, day) = (part(0, 4)?, part(5, 7)?, part(8, 10)?);
+    let year = if month <= 2 { year - 1 } else { year };
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + day_of_year - 719_468;
+    Some(days * 86400 + part(11, 13)? * 3600 + part(14, 16)? * 60 + part(17, 19)?)
+}
+
+/// Output between two times from GitHub's log, which exists once the whole job has ended.
+pub fn github_output(repo: &str, link: &Link, from: &str, to: Option<&str>) -> Result<String> {
+    repo_parts(repo)?;
+    let id = link.job_id().ok_or("Invalid job address")?;
+    Ok(between(&github::job_log(repo, id)?, from, to))
+}
+/// The same from the log the runner keeps on this computer while the job runs.
+pub fn local_output(dir: &Path, from: &str, to: Option<&str>) -> Result<String> {
+    let Some(path) = job_page(&dir.join("_diag/pages")) else {
+        return Ok(String::new());
+    };
+    // The runner deletes the file when it has uploaded it.
+    let Ok(mut file) = fs::File::open(path) else {
+        return Ok(String::new());
+    };
+    let length = file.metadata().map_err(err)?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(TAIL)))
+        .map_err(err)?;
+    let mut bytes = Vec::new();
+    file.take(TAIL).read_to_end(&mut bytes).map_err(err)?;
+    Ok(between(&String::from_utf8_lossy(&bytes), from, to))
+}
+/// Each step writes its own `{timeline}_{record}_{page}.log`, and the job writes one with all of them.
+/// The job's is the one that began first, since finished steps are deleted.
+fn job_page(pages: &Path) -> Option<PathBuf> {
+    let files: Vec<_> = fs::read_dir(pages)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            let timeline = name.strip_suffix(".log")?.split_once('_')?.0.to_owned();
+            let metadata = entry.metadata().ok()?;
+            Some((timeline, entry.path(), metadata))
+        })
+        .collect();
+    let newest = files
+        .iter()
+        .max_by_key(|(_, _, metadata)| metadata.modified().ok())?;
+    files
+        .iter()
+        .filter(|(timeline, _, _)| *timeline == newest.0)
+        .filter_map(|(_, path, metadata)| {
+            let mut start = [0u8; 40];
+            let size = fs::File::open(path).ok()?.read(&mut start).ok()?;
+            let start = String::from_utf8_lossy(&start[..size]).into_owned();
+            let (at, _) = stamp(&start)?;
+            Some(((at.to_owned(), Reverse(metadata.len())), path))
+        })
+        .min_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, path)| path.clone())
+}
+/// Splits `2026-12-29T08:04:31.1234567Z message`.
+fn stamp(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_start_matches('\u{feff}');
+    let bytes = line.as_bytes();
+    if bytes.len() < 20 || !bytes[0].is_ascii_digit() || bytes[10] != b'T' || bytes[19] != b'.' {
+        return None;
+    }
+    Some(line.split_once(' ').unwrap_or((line, "")))
+}
+fn between(log: &str, from: &str, to: Option<&str>) -> String {
+    let second = |text: &str| text.get(..19).unwrap_or_default().to_owned();
+    let (from, to) = (second(from), to.map(second));
+    let mut lines: Vec<String> = Vec::new();
+    let mut inside = false;
+    let mut last_error = None;
+    for line in log.lines() {
+        // A message can span lines. Only its first has a time.
+        let text = match stamp(line) {
+            Some((at, text)) => {
+                let at = second(at);
+                inside = at >= from && to.as_ref().is_none_or(|to| at <= *to);
+                if at == from && text.starts_with("##[group]Run ") {
+                    // The step before can end in the same second. This is where this one begins.
+                    lines.clear();
+                }
+                text
+            }
+            None => line,
+        };
+        if !inside {
+            continue;
+        }
+        if let Some(text) = readable(text) {
+            if text.starts_with("Error: ") {
+                last_error = Some(lines.len());
+            }
+            lines.push(text);
+        }
+    }
+    // The next step can begin in the same second. A failed step ends with its error.
+    if let (Some(_), Some(error)) = (&to, last_error) {
+        lines.truncate(error + 1);
+    }
+    let extra = lines.len().saturating_sub(KEEP_LINES);
+    lines.drain(..extra);
+    lines.join("\n")
+}
+/// Drops colour codes and turns the runner's `##[error]` style markers into words.
+fn readable(line: &str) -> Option<String> {
+    let mut text = String::with_capacity(line.len());
+    let mut rest = line.trim_end();
+    while let Some((before, after)) = rest.split_once('\u{1b}') {
+        text.push_str(before);
+        rest = match after.strip_prefix('[') {
+            Some(code) => code
+                .find(|c: char| ('@'..='~').contains(&c))
+                .map_or("", |end| &code[end + 1..]),
+            None => after,
+        };
+    }
+    text.push_str(rest);
+    // A progress line redraws itself. Only its last state is worth showing.
+    let text = text.rsplit('\r').next().unwrap_or_default();
+    let Some((marker, message)) = text
+        .strip_prefix("##[")
+        .and_then(|marked| marked.split_once(']'))
+    else {
+        return Some(text.to_owned());
+    };
+    match marker {
+        "endgroup" => None,
+        "error" => Some(format!("Error: {message}")),
+        "warning" => Some(format!("Warning: {message}")),
+        _ => Some(message.to_owned()),
+    }
+}
+/// Only a job or one of its steps on GitHub may be opened.
+pub fn is_job_url(url: &str) -> bool {
+    let Some(path) = url.strip_prefix("https://github.com/") else {
+        return false;
+    };
+    let (path, step) = path.split_once('#').unwrap_or((path, "step:1:1"));
+    let number = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
+    let parts: Vec<&str> = path.split('/').collect();
+    let step: Vec<&str> = step.split(':').collect();
+    matches!(parts[..], [owner, repo, "actions", "runs", run, "job", job]
+        if repo_parts(&format!("{owner}/{repo}")).is_ok() && number(run) && number(job))
+        && matches!(step[..], ["step", step, line] if number(step) && number(line))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const LOG: &str = "\u{feff}2026-12-29T08:04:31.0000000Z the step before
+2026-12-29T08:04:31.1000000Z ##[group]Run npm test
+2026-12-29T08:04:31.2000000Z \u{1b}[36;1mnpm test\u{1b}[0m
+2026-12-29T08:04:31.2000000Z ##[endgroup]
+2026-12-29T08:04:40.0000000Z 10%\r100%
+2026-12-29T08:04:41.0000000Z expected 1
+  received 2
+2026-12-29T08:04:42.0000000Z ##[error]Process completed with exit code 1.
+2026-12-29T08:04:42.5000000Z Post job cleanup.
+2026-12-29T08:04:50.0000000Z later
+";
+
+    #[test]
+    fn cuts_one_step_out_of_the_log() {
+        assert_eq!(
+            between(LOG, "2026-12-29T08:04:31Z", Some("2026-12-29T08:04:42Z")),
+            "Run npm test\nnpm test\n100%\nexpected 1\n  received 2\nError: Process completed with exit code 1."
+        );
+        assert_eq!(between(LOG, "2026-12-29T08:04:50Z", None), "later");
+        assert_eq!(between(LOG, "2026-12-29T09:00:00Z", None), "");
+    }
+
+    #[test]
+    fn reads_the_job_page_and_not_a_step_or_an_older_job() {
+        let dir = std::env::temp_dir().join(format!("runnerdeck-pages-{}", std::process::id()));
+        let pages = dir.join("_diag/pages");
+        fs::create_dir_all(&pages).unwrap();
+        assert_eq!(local_output(&dir, "2026", None).unwrap(), "");
+        let write = |name: &str, text: &str, age: u64| {
+            let path = pages.join(name);
+            fs::write(&path, text).unwrap();
+            let time = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        write("old_job_1.log", "2026-12-28T00:00:00.0000000Z old\n", 900);
+        write("now_job_1.log", LOG, 1);
+        write("now_step_1.log", "2026-12-29T08:04:50.0000000Z step\n", 0);
+        assert_eq!(
+            local_output(&dir, "2026-12-29T08:04:50Z", None).unwrap(),
+            "later"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn matches_finished_jobs_by_time() {
+        let job = |id: u32, end: &str| -> Job {
+            serde_json::from_value(json!({
+                "name": "build", "runner_name": "web-01", "status": "completed",
+                "conclusion": "success", "started_at": "2026-12-29T08:00:00Z",
+                "completed_at": end, "workflow_name": "CI", "head_branch": "main",
+                "html_url": format!("https://github.com/o/r/actions/runs/1/job/{id}"), "steps": []
+            }))
+            .unwrap()
+        };
+        let jobs = [
+            job(1, "2026-12-29T08:04:00Z"),
+            job(2, "2026-12-29T08:05:00Z"),
+        ];
+        let id = |at, taken: &[String]| ended_at(&jobs, at, taken).and_then(|j| j.link().job_id());
+        assert_eq!(id("2026-12-29 08:04:58Z", &[]), Some(2));
+        assert_eq!(
+            id("2026-12-29 08:04:58Z", &[jobs[1].html_url.clone()]),
+            Some(1)
+        );
+        assert_eq!(id("2026-12-29 09:00:00Z", &[]), None);
+        assert_eq!(jobs[0].started().unwrap(), "2026-12-29 08:00:00Z");
+        assert_eq!(seconds("2026-03-01T00:00:00Z"), Some(1_772_323_200));
+        assert_eq!(seconds("1970-01-01 00:00:09Z"), Some(9));
+    }
+
+    #[test]
+    fn opens_only_github_jobs() {
+        let job = "https://github.com/o/r/actions/runs/12/job/34";
+        assert!(is_job_url(job));
+        assert!(is_job_url(&format!("{job}#step:6:1")));
+        for url in [
+            "https://github.com/o/r/actions/runs/12",
+            "https://github.com.evil.test/o/r/actions/runs/12/job/34",
+            "https://github.com/o/r/actions/runs/12/job/34 --help",
+            "https://github.com/o/r/actions/runs/12/job/34#x",
+            "file:///etc/passwd",
+        ] {
+            assert!(!is_job_url(url), "{url}");
+        }
+    }
+}
