@@ -1,3 +1,4 @@
+import { useSession } from "./session";
 import { useEffect, useRef, useState } from "react";
 import {
   invoke,
@@ -200,7 +201,7 @@ function useOutput(runner: string, job: Job, step: Step | undefined) {
       live = false;
       clearTimeout(timer);
     };
-  }, [runner, key, from, to, ended]);
+  }, [runner, key, from, to, ended, job]);
   return { text: output.key === key ? output.text : "", failed };
 }
 
@@ -380,8 +381,8 @@ function History({
   const days: { day: string; jobs: Finished[] }[] = [];
   for (const job of [...runner.recent].reverse()) {
     const day = dayOf(job.at, now);
-    if (days[days.length - 1]?.day === day)
-      days[days.length - 1].jobs.push(job);
+    const last = days.at(-1);
+    if (last?.day === day) last.jobs.push(job);
     else days.push({ day, jobs: [job] });
   }
   if (!days.length)
@@ -458,32 +459,32 @@ function History({
 }
 
 type Tab = "job" | "history" | "output";
-// Runners whose older jobs were looked up since RunnerDeck started, up to which job.
-const lookedUp = new Map<string, string>();
 /** Finds jobs on GitHub that finished while RunnerDeck wasn't there to see them. */
 export function useHistoryLinks(runners: Runner[], signedIn: boolean) {
+  const { history: lookedUp } = useSession();
   const wanted = runners.flatMap((runner) => {
     const last = runner.recent[runner.recent.length - 1] as
       Finished | undefined;
-    const before = lookedUp.get(runner.id);
+    const before = lookedUp.get(runner.identity);
     // Once for what is already there, then only for a new job that was missed.
     return !last ||
       runner.recent.every((job) => job.link) ||
       before === last.at ||
       (before && last.link)
       ? []
-      : [{ id: runner.id, at: last.at }];
+      : [{ id: runner.id, identity: runner.identity, at: last.at }];
   });
+  const jobs = JSON.stringify(wanted);
   useEffect(() => {
-    if (!signedIn || !wanted.length) return;
+    if (!signedIn || jobs === "[]") return;
     const timer = setTimeout(() => {
-      for (const { id, at } of wanted) {
-        lookedUp.set(id, at);
-        invoke("link_history", { id }).catch(() => lookedUp.delete(id));
+      for (const { id, identity, at } of JSON.parse(jobs) as typeof wanted) {
+        lookedUp.set(identity, at);
+        invoke("link_history", { id }).catch(() => lookedUp.delete(identity));
       }
     }, 1500);
     return () => clearTimeout(timer);
-  }, [signedIn, JSON.stringify(wanted)]);
+  }, [signedIn, jobs, lookedUp]);
 }
 
 export function Activity({

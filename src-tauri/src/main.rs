@@ -239,8 +239,9 @@ async fn snapshot() -> Result<Snapshot> {
     background(discover).await
 }
 #[tauri::command]
-async fn register_runner(input: Registration) -> Result<RunnerView> {
-    tauri::async_runtime::spawn_blocking(move || register(input, generation()))
+async fn register_runner(input: Registration, owner: String) -> Result<RunnerView> {
+    let generation = uuid::Uuid::parse_str(&owner).map_err(err)?.to_string();
+    tauri::async_runtime::spawn_blocking(move || register(input, generation))
         .await
         .map_err(err)?
 }

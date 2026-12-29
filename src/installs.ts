@@ -10,7 +10,12 @@ import {
 } from "./api";
 
 /** Sets up one runner, or finishes one that was registered before an earlier try failed. */
-async function setUp(input: Registration, more: boolean, again: boolean) {
+async function setUp(
+  input: Registration,
+  owner: string,
+  more: boolean,
+  again: boolean,
+) {
   const { repo, name, service } = input;
   if (again) {
     const { runners } = await invoke<Snapshot>("snapshot");
@@ -18,11 +23,17 @@ async function setUp(input: Registration, more: boolean, again: boolean) {
       (r) => r.registered && sameLabel(r.id, `${repo}/${name}`),
     );
     if (found) {
+      if (!found.identity.startsWith(owner + ":"))
+        throw new Error("A different installation now uses this name.");
       if (service && !found.service) {
-        if (await runAction(found, "service")) throw new Error("Review the active job before changing runner mode.");
+        if (await runAction(found, "service"))
+          throw new Error("Review the active job before changing runner mode.");
         // Windows re-registers a runner during conversion.
-        const updated = (await invoke<Snapshot>("snapshot")).runners.find(r=>r.id===found.id);
-        if (!updated?.service) throw new Error("Could not verify service setup.");
+        const updated = (await invoke<Snapshot>("snapshot")).runners.find(
+          (r) => r.id === found.id,
+        );
+        if (!updated?.service || !updated.identity.startsWith(owner + ":"))
+          throw new Error("Could not verify service setup.");
         if (!updated.running) await runAction(updated, "start");
         return;
       }
@@ -30,7 +41,10 @@ async function setUp(input: Registration, more: boolean, again: boolean) {
       return;
     }
   }
-  await invoke("register_runner", { input: { ...input, more_copies: more } });
+  await invoke("register_runner", {
+    owner,
+    input: { ...input, more_copies: more },
+  });
 }
 
 /** Works through registered batches in the background, in the order they were added. */
@@ -42,6 +56,7 @@ export function useInstalls(
   const queue = useRef<Batch[]>([]);
   const nextId = useRef(1);
   const working = useRef(false);
+  const owners = useRef(new Map<number, string>());
   const retried = useRef(new Set<number>());
   const done = useRef(onDone);
   done.current = onDone;
@@ -51,7 +66,10 @@ export function useInstalls(
   };
   const update = (id: number, change: Partial<Batch>) =>
     save(queue.current.map((b) => (b.id === id ? { ...b, ...change } : b)));
-  const drop = (id: number) => save(queue.current.filter((b) => b.id !== id));
+  const drop = (id: number) => {
+    owners.current.delete(id);
+    save(queue.current.filter((b) => b.id !== id));
+  };
   const waiting = () => queue.current.filter((b) => !b.error);
   const work = async () => {
     if (working.current) return;
@@ -61,12 +79,17 @@ export function useInstalls(
       const name = names[batch.done];
       const left = waiting().reduce((n, b) => n + b.names.length - b.done, 0);
       try {
+        if (!name) throw new Error("Missing runner name");
+        const owner = owners.current.get(id) ?? crypto.randomUUID();
+        owners.current.set(id, owner);
         await setUp(
           { repo, name, labels, service },
+          owner,
           left > 1,
           retried.current.delete(id),
         );
         await refresh().catch(() => {});
+        owners.current.delete(id);
         if (batch.done + 1 < names.length) update(id, { done: batch.done + 1 });
         else {
           drop(id);

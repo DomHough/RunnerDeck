@@ -1,4 +1,3 @@
-import { useEffect } from "react";
 import { PLATFORM, type Platform, type Release } from "./api";
 import type { ThemeChoice } from "./theme";
 import { Button, Segmented, Switch } from "./ui";
@@ -16,6 +15,7 @@ export type Updates = {
   /** Progress of an install, empty when none is running. */
   installing: string;
   dev: boolean;
+  locked: boolean;
   check: () => void;
   install: (version: string) => void;
   view: (url: string) => void;
@@ -70,9 +70,6 @@ export function Settings({
 }) {
   const { release, checking } = updates;
   const installing = !!updates.installing;
-  useEffect(() => {
-    if (!installing && !checking) updates.check();
-  }, []);
   const [title, note] = updateWords(updates, version);
   return (
     <main className="page scroll">
@@ -156,7 +153,7 @@ export function Settings({
               label="Developer releases"
               hint="Include pre-release builds in update checks."
               checked={updates.dev}
-              disabled={installing || checking}
+              disabled={installing || updates.locked}
               onChange={updates.setDev}
             />
           </div>

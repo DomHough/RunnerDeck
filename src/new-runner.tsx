@@ -96,7 +96,7 @@ function RepoField({
         if (e.key === "Escape") return setOpen(false);
         if (e.key === "Enter" && e.target instanceof HTMLInputElement) {
           e.preventDefault();
-          if (matches?.length === 1) choose(matches[0]);
+          if (matches?.length === 1) choose(matches[0]!);
           return;
         }
         if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
@@ -185,7 +185,9 @@ function countOn(stem: string, names: string[], from: number) {
   return `${stem}-${String(Math.max(from, ...numbers) + 1).padStart(2, "0")}`;
 }
 export const nextName = (repo: string, used: Used[]) =>
-  repo ? countOn(split(repo)[1].slice(0, 50), usedIn(repo, used), 0) : "";
+  repo
+    ? countOn((split(repo)[1] ?? repo).slice(0, 50), usedIn(repo, used), 0)
+    : "";
 /** `ios-tests` is taken to be the first, so its copy is `ios-tests-02`. */
 export const duplicateName = ({ repo, name }: Used, used: Used[]) =>
   countOn(name.replace(/-?\d{1,6}$/, "") || name, usedIn(repo, used), 1);
@@ -197,7 +199,7 @@ const MOST = 10;
  */
 export function copyNames(first: string, count: number, used: string[]) {
   if (!first || count === 1) return first ? [first] : [];
-  const [, start, digits] = /^(.*?)(\d{0,9})$/.exec(first)!;
+  const [, start = first, digits = ""] = /^(.*?)(\d{0,9})$/.exec(first)!;
   const stem = digits || start.endsWith("-") ? start : `${start}-`;
   const taken = new Set(used.map((name) => name.toLowerCase()));
   const names: string[] = [];
@@ -210,6 +212,7 @@ export function copyNames(first: string, count: number, used: string[]) {
 const numberOf = (name: string) => Number(/\d*$/.exec(name)![0]);
 function listNames(names: string[]) {
   const last = names[names.length - 1];
+  if (!last || !names[0]) return "";
   const unbroken = numberOf(last) - numberOf(names[0]) === names.length - 1;
   return names.length > 2 && unbroken
     ? `${names[0]} to ${last}`
