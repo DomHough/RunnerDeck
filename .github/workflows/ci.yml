@@ -3,6 +3,14 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, edited]
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        required: true
+      tag:
+        type: string
+        required: true
   workflow_dispatch:
   push:
     branches: [main]
@@ -15,15 +23,17 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          ref: ${{ inputs.sha || github.sha }}
           persist-credentials: false
       - name: Check Conventional Commits and squash title
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          HEAD_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          RELEASE_TAG: ${{ inputs.tag }}
           TITLE: ${{ github.event.pull_request.title }}
         run: |
           range="$HEAD_SHA"
-          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then range="$BASE..$HEAD_SHA"; fi
+          if [[ -z "$RELEASE_TAG" && -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then range="$BASE..$HEAD_SHA"; fi
           git log --format=%s "$range" > "$RUNNER_TEMP/subjects"
           if [[ -n "$TITLE" ]]; then printf '%s\n' "$TITLE" >> "$RUNNER_TEMP/subjects"; fi
           if grep -Ev '^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([^)]+\))?!?: [^[:space:]].*$' "$RUNNER_TEMP/subjects"; then
@@ -31,6 +41,21 @@ jobs:
             exit 1
           fi
       - run: python3 .github/check-versions.py
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+      - name: Lint workflows
+        run: |
+          archive=actionlint_1.7.12_linux_amd64.tar.gz
+          curl -fsSL --retry 3 "https://github.com/rhysd/actionlint/releases/download/v1.7.12/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/$archive" | sha256sum --check
+          tar xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -shellcheck=""
+      - name: Check release verifier
+        working-directory: .github/verify-release
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
   check:
     if: github.event.action != 'edited'
     strategy:
@@ -41,10 +66,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -52,5 +78,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libdbus-1-dev libxdo-dev
       - run: npm ci
+      - run: npm run format:check
+      - run: npm run lint
+      - run: npm test
       - run: npm run build
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
