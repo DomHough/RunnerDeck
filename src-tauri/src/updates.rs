@@ -1,5 +1,4 @@
 use super::{app_version, err, github, settings, Result, RELEASE_REPO};
-use reqwest::Method;
 use semver::Version;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -90,10 +89,14 @@ fn select(
 }
 
 fn check(dev: bool) -> Result<Option<Update>> {
-    let releases = github::api(
-        Method::GET,
-        &format!("repos/{RELEASE_REPO}/releases?per_page=100"),
-    )?;
+    let releases: Value = github::client()?
+        .get(format!(
+            "https://api.github.com/repos/{RELEASE_REPO}/releases?per_page=100"
+        ))
+        .send()
+        .and_then(|response| response.error_for_status())
+        .and_then(|response| response.json())
+        .map_err(err)?;
     Ok(select(
         releases.as_array().ok_or("Invalid releases response")?,
         &Version::parse(&app_version()).map_err(err)?,

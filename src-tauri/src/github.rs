@@ -397,7 +397,7 @@ pub fn set_test_token() {
     }
 }
 
-/// Fetch only numeric asset IDs from RunnerDeck's own private repository.
+/// Fetch only numeric asset IDs from RunnerDeck's own public repository.
 /// Reqwest removes Authorization on cross-host redirects to GitHub storage.
 pub fn release_asset(id: u64, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;
@@ -407,7 +407,6 @@ pub fn release_asset(id: u64, limit: u64) -> Result<Vec<u8>> {
             super::RELEASE_REPO
         ))
         .header("Accept", "application/octet-stream")
-        .bearer_auth(access_token()?)
         .timeout(Duration::from_secs(300))
         .send()
         .and_then(|r| r.error_for_status())

@@ -22,10 +22,9 @@ export type Updates = {
   setDev: (dev: boolean) => void;
 };
 
-function updateWords(updates: Updates, version: string, signedIn: boolean) {
+function updateWords(updates: Updates, version: string) {
   const { release, checking, error, installing } = updates;
   const have = `Version ${version || "…"}`;
-  if (!signedIn) return [have, "Connect GitHub to check for updates."];
   if (checking) return [have, "Checking for updates…"];
   if (release?.newer)
     return [
@@ -72,9 +71,9 @@ export function Settings({
   const { release, checking } = updates;
   const installing = !!updates.installing;
   useEffect(() => {
-    if (signedIn && !installing && !checking) updates.check();
-  }, [signedIn]);
-  const [title, note] = updateWords(updates, version, signedIn);
+    if (!installing && !checking) updates.check();
+  }, []);
+  const [title, note] = updateWords(updates, version);
   return (
     <main className="page scroll">
       <div className="settings">
@@ -147,11 +146,9 @@ export function Settings({
                     )}
                   </>
                 ) : (
-                  signedIn && (
-                    <Button busy={checking} onClick={updates.check}>
-                      Check for updates
-                    </Button>
-                  )
+                  <Button busy={checking} onClick={updates.check}>
+                    Check for updates
+                  </Button>
                 )}
               </div>
             </div>
