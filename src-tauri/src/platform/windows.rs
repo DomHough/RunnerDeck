@@ -55,7 +55,7 @@ pub fn service_action(dir: &Path, action: &str) -> Result<()> {
 }
 pub fn require_admin() -> Result<()> {
     let groups = checked(
-        &mut command("whoami.exe").arg("/groups"),
+        command("whoami.exe").arg("/groups"),
         "Check Windows privileges",
     )?;
     if groups.contains("S-1-16-12288") || groups.contains("S-1-16-16384") {
