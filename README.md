@@ -137,4 +137,8 @@ Runner folders live under `~/runners/owner/repo/runner-name` on macOS and Linux,
 - **Works manually but fails as a service?** Check the service account’s file access and executable search path. On Linux, check that systemd user services are available. On Windows, changing service mode re-registers the runner.
 - **Missing output?** Local step logs can arrive in batches. Check **Runner output** for listener errors and **Open in GitHub** for the complete job log.
 
+## License
+
+RunnerDeck is available under the [MIT License](LICENSE). The bundled [Spline Sans fonts](public/licenses/) retain their own licenses.
+
 [Build and contribute](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/DomHough/RunnerDeck/issues)
