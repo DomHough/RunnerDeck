@@ -1,0 +1,147 @@
+/* RunnerDeck design tokens. Green (--live) means a runner is up and nothing else. */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --rail: #0e1622;
+  --ground: #131c2a;
+  --raised: #1c2838;
+  --field: #0b121c;
+  --hover: #223145;
+  --selected: #2a3c53;
+  --line: #29384c;
+  --edge: #6a829e;
+  --ink: #eaf1f8;
+  --ink-soft: #a3b4c8;
+  --action: #eaf1f8;
+  --action-hover: #ffffff;
+  --on-action: #131c2a;
+  --live: #4be3b4;
+  --fail: #ff9480;
+  --fail-tint: #3a2228;
+  --fail-solid: #c23b24;
+  --on-fail: #ffffff;
+  --warn: #f2c14e;
+  --warn-tint: #332c1d;
+  --console: #0a1019;
+  --console-line: #223044;
+  --console-ink: #d3deea;
+  --console-soft: #8fa2b8;
+  --console-live: #4be3b4;
+  --console-fail: #ff9480;
+  --scrim: rgba(5, 9, 15, 0.68);
+  --shadow-dialog: 0 24px 64px rgba(0, 0, 0, 0.55);
+}
+[data-theme="light"] {
+  color-scheme: light;
+  --rail: #e8edf3;
+  --ground: #f8fafc;
+  --raised: #ffffff;
+  --field: #ffffff;
+  --hover: #dce4ec;
+  --selected: #d5dfea;
+  --line: #d3dce6;
+  --edge: #71859b;
+  --ink: #131c2a;
+  --ink-soft: #4a5c71;
+  --action: #131c2a;
+  --action-hover: #2a3b50;
+  --on-action: #ffffff;
+  --live: #086a4f;
+  --fail: #b02f1a;
+  --fail-tint: #fbe6e1;
+  --fail-solid: #b02f1a;
+  --on-fail: #ffffff;
+  --warn: #855300;
+  --warn-tint: #fcf0d6;
+  --console: #131c2a;
+  --console-line: #2a3b50;
+  --console-ink: #d9e3ee;
+  --console-soft: #9aabc0;
+  --console-live: #4be3b4;
+  --console-fail: #ff9480;
+  --scrim: rgba(19, 28, 42, 0.42);
+  --shadow-dialog: 0 24px 64px rgba(19, 28, 42, 0.24);
+}
+:root {
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-12: 48px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --font-sans:
+    "Spline Sans Variable", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono:
+    "Spline Sans Mono Variable", ui-monospace, "SF Mono", Menlo, Consolas,
+    monospace;
+}
+.runner-title {
+  font-family: var(--font-mono);
+  font-size: 28px;
+  line-height: 34px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.code {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 450;
+}
+.code-small {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 450;
+}
+.device-code {
+  font-family: var(--font-mono);
+  font-size: 32px;
+  line-height: 40px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+}
+.display {
+  font-family: var(--font-sans);
+  font-size: 44px;
+  line-height: 48px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+.page-title {
+  font-family: var(--font-sans);
+  font-size: 24px;
+  line-height: 30px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.heading {
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 22px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+}
+.body {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 21px;
+  font-weight: 400;
+}
+.label {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 550;
+}
+.small {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 17px;
+  font-weight: 400;
+}

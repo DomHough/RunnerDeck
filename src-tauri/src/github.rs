@@ -178,6 +178,43 @@ pub fn add_labels(repo: &str, runner_id: u64, labels: &[&str]) -> Result<Value> 
         Some(&serde_json::json!({ "labels": labels })),
     )
 }
+/// The label becomes one escaped path segment. An empty or dot segment would address
+/// the whole label list instead, which GitHub answers by removing every custom label.
+fn label_endpoint(repo: &str, runner_id: u64, label: &str) -> Result<String> {
+    if label.trim().is_empty() || label == "." || label == ".." {
+        return Err("Invalid label".into());
+    }
+    let mut url = reqwest::Url::parse("https://api.github.com/").map_err(err)?;
+    url.path_segments_mut()
+        .map_err(|_| "Invalid GitHub address")?
+        .push(label);
+    Ok(format!(
+        "repos/{repo}/actions/runners/{runner_id}/labels/{}",
+        url.path().trim_start_matches('/')
+    ))
+}
+pub fn remove_label(repo: &str, runner_id: u64, label: &str) -> Result<Value> {
+    api(Method::DELETE, &label_endpoint(repo, runner_id, label)?)
+}
+pub fn blob(repo: &str, sha: &str) -> Result<String> {
+    use std::io::Read;
+    let response = client()?
+        .get(format!(
+            "https://api.github.com/repos/{repo}/git/blobs/{sha}"
+        ))
+        .header("Accept", "application/vnd.github.raw+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .bearer_auth(access_token()?)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(http_error)?;
+    let mut text = Vec::new();
+    response
+        .take(1024 * 1024)
+        .read_to_end(&mut text)
+        .map_err(err)?;
+    Ok(String::from_utf8_lossy(&text).into_owned())
+}
 pub fn repositories() -> Result<Vec<String>> {
     let token = access_token()?;
     let mut repositories = Vec::new();
@@ -374,4 +411,21 @@ pub fn release_asset(id: u64, limit: u64) -> Result<Vec<u8>> {
         return Err("Invalid update download size".into());
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_stay_one_path_segment() {
+        let end = |label| label_endpoint("o/r", 7, label);
+        assert_eq!(
+            end("gpu a/b?c").unwrap(),
+            "repos/o/r/actions/runners/7/labels/gpu%20a%2Fb%3Fc"
+        );
+        for label in ["", " ", ".", ".."] {
+            assert!(end(label).is_err());
+        }
+    }
 }
