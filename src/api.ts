@@ -91,8 +91,21 @@ export type Waiting = {
   since: string | null;
   labels: string[];
 };
+/** A run, or one of its jobs, that its workflow's `concurrency` setting holds back. */
+export type Held = {
+  repo: string;
+  name: string;
+  link: JobLink;
+  since: string | null;
+  /** Empty when GitHub doesn't say what goes first. */
+  place: {
+    ahead: number | null;
+    holder: { run: number; name: string } | null;
+  };
+};
 export type JobQueue = {
   jobs: Waiting[];
+  held: Held[];
   failed: [repo: string, error: string][];
   requests: number;
 };

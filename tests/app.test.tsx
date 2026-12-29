@@ -13,7 +13,7 @@ import { App } from "../src/app";
 import { useUpdates } from "../src/updates";
 import { useWorkflows } from "../src/labels";
 import { Session, createSession } from "../src/session";
-import { useQueue, sortQueue } from "../src/queue";
+import { heldBehind, useQueue, sortQueue } from "../src/queue";
 import { useInstalls } from "../src/installs";
 import { copyNames } from "../src/new-runner";
 
@@ -63,7 +63,7 @@ beforeEach(() => {
       case "machine_labels":
         return [];
       case "job_queue":
-        return { jobs: [], requests: 1, failed: [] };
+        return { jobs: [], held: [], requests: 1, failed: [] };
       default:
         return null;
     }
@@ -184,6 +184,55 @@ it("refreshes an open workflow page, signals stale results and retries", async (
   act(result.current.retry);
   await tick();
   expect(result.current.error).toBe("");
+});
+it("shows runs held by their workflow and what they wait behind", async () => {
+  const held = (name: string, ahead: number | null, holder: boolean) => ({
+    repo: "a/b",
+    name,
+    link: {
+      url: `https://github.com/a/b/actions/runs/${name.length}`,
+      workflow: "",
+      branch: "main",
+      queued: null,
+    },
+    since: null,
+    place: { ahead, holder: holder ? { run: 7, name: "Deploy #41" } : null },
+  });
+  const url = "https://github.com/a/b/actions/runs/7/job/9";
+  const link = { url, workflow: "Deploy", branch: "main", queued: null };
+  const working = { ...runner, current_job: "deploy", current_link: link };
+  expect(heldBehind(held("x", 2, true), [working])).toBe(
+    "2 runs ahead. Deploy #41 is running on one",
+  );
+  // A run on another computer, whose number only starts the same.
+  const other = { ...link, url: url.replace("/7/", "/77/") };
+  expect(
+    heldBehind(held("x", 1, true), [{ ...working, current_link: other }]),
+  ).toBe("Deploy #41 is running");
+  const answer = call.getMockImplementation()!;
+  call.mockImplementation(async (command, args) =>
+    command === "job_queue"
+      ? {
+          jobs: [],
+          held: [held("Deploy #42", null, false)],
+          requests: 1,
+          failed: [],
+        }
+      : answer(command, args),
+  );
+  render(<App />);
+  await tick();
+  fireEvent.click(screen.getByText("1 waiting"));
+  expect(screen.getByText("Held by their workflow")).toBeTruthy();
+  expect(screen.getByText("Waiting for another run to finish")).toBeTruthy();
+  expect(screen.queryByText(/Nothing is waiting/)).toBeNull();
+  fireEvent.click(screen.getByLabelText("Open Deploy #42 in GitHub"));
+  expect(call).toHaveBeenCalledWith("open_job", {
+    url: "https://github.com/a/b/actions/runs/10",
+  });
+  fireEvent.click(screen.getByTitle("Open repository page"));
+  await tick();
+  expect(screen.getByText("1 held by its workflow")).toBeTruthy();
 });
 it("never displays an old queue after changing accounts or repositories", async () => {
   const first = createSession("a"),

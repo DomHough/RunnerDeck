@@ -7,6 +7,7 @@ import {
   sameLabel,
   splitLabels,
   type Batch,
+  type Held,
   type JobQueue,
   type Runner,
   type Waiting,
@@ -77,7 +78,7 @@ export function useQueue(
   const current = state.session === session && state.repos === repos;
   return {
     queue: !repos
-      ? { jobs: [], failed: [], requests: 0 }
+      ? { jobs: [], held: [], failed: [], requests: 0 }
       : current
         ? state.queue
         : undefined,
@@ -114,9 +115,7 @@ export type QueueContext = {
 };
 /** Waiting jobs, oldest first, and what each one waits for. */
 export function sortQueue(jobs: Waiting[] | undefined, context: QueueContext) {
-  const entries = [...(jobs ?? [])]
-    .sort((a, b) => (a.since ?? "").localeCompare(b.since ?? ""))
-    .map((job) => sort(job, context));
+  const entries = oldestFirst(jobs ?? []).map((job) => sort(job, context));
   return {
     stuck: entries.filter((entry) => entry.stuck),
     waiting: entries.filter((entry) => !entry.stuck),
@@ -308,6 +307,45 @@ export function QueueRow({
     />
   );
 }
+const oldestFirst = <T extends { since: string | null }>(items: T[]) =>
+  [...items].sort((a, b) => (a.since ?? "").localeCompare(b.since ?? ""));
+/** Says what has to end before a held run can go, and which runner that is on. */
+export function heldBehind({ place }: Held, runners: Runner[]) {
+  const { ahead, holder } = place;
+  if (!holder) return "Waiting for another run to finish";
+  const on = runners.find(
+    (r) =>
+      r.running &&
+      r.current_job &&
+      r.current_link?.url.includes(`/actions/runs/${holder.run}/`),
+  );
+  const first = `${holder.name} is running${on ? ` on ${on.name}` : ""}`;
+  return ahead && ahead > 1 ? `${ahead} runs ahead. ${first}` : first;
+}
+export function HeldRows({
+  held,
+  runners,
+  now,
+  onOpen,
+}: {
+  held: Held[];
+  runners: Runner[];
+  now: number;
+  onOpen: (url: string) => void;
+}) {
+  return oldestFirst(held).map((item) => (
+    <Row
+      key={item.link.url}
+      icon={<MarkIcon mark="held" label="Held" />}
+      name={item.name}
+      from={join(item.link.workflow, item.link.branch, item.repo)}
+      say={heldBehind(item, runners)}
+      time={took(item.since, now)}
+      url={item.link.url}
+      onOpen={onOpen}
+    />
+  ));
+}
 /** The time, kept current while a page shows how long things take. */
 export function useNow() {
   const [now, setNow] = useState(Date.now);
@@ -341,6 +379,7 @@ export function QueuePage({
   const { queue, error, refresh } = state;
   const { stuck, waiting } = sortQueue(queue?.jobs, context);
   const { runners, busy } = context;
+  const held = queue?.held ?? [];
   const working = runners.filter((r) => r.running && r.current_job);
   // Several jobs behind one runner could run side by side on a second one.
   const alone = waiting.flatMap((entry) => entry.only ?? []);
@@ -415,13 +454,30 @@ export function QueuePage({
             </Button>
           </div>
         )}
-        {signedIn && !error && !stuck.length && !waiting.length && (
-          <p className="body soft" role="status">
-            {!queue
-              ? "Checking GitHub for waiting jobs…"
-              : "Nothing is waiting. New jobs show here until a runner takes them."}
-          </p>
+        {held.length > 0 && (
+          <Section
+            title="Held by their workflow"
+            note="It only lets one run go at a time, whichever runners are free."
+          >
+            <HeldRows
+              held={held}
+              runners={runners}
+              now={now}
+              onOpen={openUrl}
+            />
+          </Section>
         )}
+        {signedIn &&
+          !error &&
+          !stuck.length &&
+          !waiting.length &&
+          !held.length && (
+            <p className="body soft" role="status">
+              {!queue
+                ? "Checking GitHub for waiting jobs…"
+                : "Nothing is waiting. New jobs show here until a runner takes them."}
+            </p>
+          )}
         {working.length > 0 && (
           <Section title="Running">
             {working.map((runner) => (

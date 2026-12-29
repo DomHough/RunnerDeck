@@ -246,6 +246,18 @@ pub fn blob(repo: &str, sha: &str) -> Result<String> {
         1024 * 1024,
     )
 }
+/// A file as it is at one commit.
+pub fn file(repo: &str, path: &str, commit: &str) -> Result<String> {
+    let mut url = reqwest::Url::parse("https://api.github.com/").map_err(err)?;
+    url.path_segments_mut()
+        .map_err(|_| "Invalid GitHub address")?
+        .extend(path.split('/'));
+    text(
+        &format!("repos/{repo}/contents{}?ref={commit}", url.path()),
+        "application/vnd.github.raw+json",
+        1024 * 1024,
+    )
+}
 /// A finished job's whole log. GitHub answers with a redirect to storage, which gets no token.
 pub fn job_log(repo: &str, job: u64) -> Result<String> {
     text(
