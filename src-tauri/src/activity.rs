@@ -18,6 +18,9 @@ pub struct Link {
     pub url: String,
     pub workflow: String,
     pub branch: String,
+    /// When GitHub queued it. The job started once a runner took it.
+    #[serde(default)]
+    pub queued: Option<String>,
 }
 impl Link {
     fn job_id(&self) -> Option<u64> {
@@ -57,6 +60,7 @@ impl Job {
             url: self.html_url.clone(),
             workflow: self.workflow_name.clone().unwrap_or_default(),
             branch: self.head_branch.clone().unwrap_or_default(),
+            queued: self.created_at.clone(),
         }
     }
     fn ran_on(&self, runner: &str) -> bool {

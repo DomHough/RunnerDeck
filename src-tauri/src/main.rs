@@ -1166,6 +1166,11 @@ fn open_job(url: String) -> Result<()> {
     platform::open_url(&url)
 }
 #[tauri::command]
+fn open_repo(repo: String) -> Result<()> {
+    repo_parts(&repo)?;
+    platform::open_url(&format!("https://github.com/{repo}"))
+}
+#[tauri::command]
 fn machine_labels() -> [&'static str; 3] {
     default_labels()
 }
@@ -1266,6 +1271,7 @@ fn main() {
             link_history,
             step_output,
             open_job,
+            open_repo,
             runner_action,
             logs,
             auth_status,
