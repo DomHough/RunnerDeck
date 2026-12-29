@@ -1,9 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod activity;
+#[cfg(any(windows, test))]
+mod conversion;
 mod github;
 mod identity;
 mod jobs;
+mod preflight;
 use identity::{generation, identity, verify};
 mod platform;
 mod updates;
@@ -598,33 +601,11 @@ fn set_service(dir: &Path, runner: &mut Runner, enable: bool) -> Result<()> {
     #[cfg(windows)]
     platform::require_admin()?;
     let was_running = service_running(dir) || foreground_running(dir, runner);
-    stop(dir, runner)?;
     #[cfg(windows)]
-    {
-        // GitHub's Windows service choice is made by config.cmd, so reconfigure the existing installation.
-        unregister_runner(dir, runner)?;
-        if let Err(error) = configure_runner(dir, runner, enable) {
-            let restoration = configure_runner(dir, runner, installed);
-            if restoration.is_ok() && was_running {
-                let _ = start(dir, runner);
-            }
-            return Err(format!(
-                "Could not change runner mode: {error}. Previous mode recovery: {}",
-                if restoration.is_ok() {
-                    "restored"
-                } else {
-                    "failed"
-                }
-            ));
-        }
-        if was_running {
-            start(dir, runner)?;
-        } else if service_running(dir) {
-            platform::service_action(dir, "stop")?;
-        }
-    }
+    conversion::switch(dir, runner, enable, was_running)?;
     #[cfg(not(windows))]
     {
+        stop(dir, runner)?;
         if enable {
             platform::service_action(dir, "install")?;
             remember_service(dir)?;
@@ -1198,8 +1179,13 @@ fn machine_labels() -> [&'static str; 3] {
     default_labels()
 }
 #[tauri::command]
-async fn runner_action(id: String, action: Action, identity: String) -> Result<()> {
-    background(move || change(&id, action, &identity)).await
+async fn runner_action(
+    id: String,
+    action: Action,
+    identity: String,
+    accepted: Option<preflight::Warning>,
+) -> Result<Option<preflight::Warning>> {
+    background(move || preflight::execute(&id, action, &identity, accepted)).await
 }
 #[tauri::command]
 async fn logs(id: String, offsets: BTreeMap<String, u64>) -> Result<Vec<LogChunk>> {

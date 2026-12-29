@@ -5,6 +5,7 @@ import {
   invoke,
   runAction,
   type RunnerAction,
+  type Interruption,
   labelsOf,
   message,
   sameLabel,
@@ -44,7 +45,7 @@ type Auth =
   | { state: "out"; error?: string }
   | { state: "offline"; error: string };
 type Ask =
-  | { kind: "stop"; identity:string; id: string; action: "stop" | "service" | "foreground" }
+  | { kind: "stop"; identity:string; id: string; action: RunnerAction; warning:Interruption }
   | { kind: "remove"; identity:string; id: string };
 const SKIPPED = "skipped-sign-in";
 const unreachable = (error: string) =>
@@ -268,9 +269,11 @@ export function App() {
       setBusy(undefined);
     }
   };
-  const act = async (r: Runner, action: RunnerAction) => {
-    await change(r.id, action, () => runAction(r,action));
-    setAsk(undefined);
+  const act = async (r: Runner, action: RunnerAction, accepted?:Interruption) => {
+    let warning:Interruption|null=null;
+    await change(r.id, action, async () => {warning = await runAction(r,action,accepted)});
+    setAsk(warning ? {kind:"stop",id:r.id,identity:r.identity,action,warning}:undefined);
+    setTyped("");
   };
   const open = (id: string) => {
     setSelected(id);
@@ -278,17 +281,13 @@ export function App() {
   };
   const toggle = (r: Runner) => {
     const state = stateOf(r);
-    if (state === "working") {
-      open(r.id);
-      setAsk({ identity:r.identity,kind: "stop", id: r.id, action: "stop" });
-    } else void act(r, state === "idle" ? "stop" : "start");
+    void act(r, state === "idle" || state==="working" ? "stop" : "start");
   };
   const setMode = (r: Runner, service: boolean) => {
     const action = service ? "service" : "foreground";
     // Windows registers the runner again to change this, which needs GitHub.
     if (platform === "windows" && auth.state === "out") return signIn();
-    if (stateOf(r) === "working") setAsk({ identity:r.identity,kind: "stop", id: r.id, action });
-    else void act(r, action);
+    void act(r, action);
   };
   const askRemove = (r: Runner) => {
     if (r.registered && auth.state === "out") return signIn();
@@ -701,28 +700,17 @@ export function App() {
         ))}
       {ask?.kind === "stop" && asked && (
         <Dialog
-          title={`${ask.action === "stop" ? "Stop" : "Restart"} ${asked.name}?`}
+          title={`${ask.action === "destroy" ? "Remove" : ask.action === "stop" ? "Stop" : "Restart"} ${asked.id}?`}
           cancel="Keep running"
-          confirm={
-            ask.action === "stop"
-              ? "Stop and cancel job"
-              : "Restart and cancel job"
-          }
+          confirm={ask.action==="destroy"?"Remove runner":ask.action==="stop"?"Stop anyway":"Restart anyway"}
           busy={!!busy}
           onCancel={() => setAsk(undefined)}
-          onConfirm={() => void act(asked, ask.action)}
+          onConfirm={() => void act(asked, ask.action, ask.warning)}
         >
-          {asked.current_job ? (
-            <>
-              It’s running <span className="code ink">{asked.current_job}</span>
-              .{" "}
-            </>
-          ) : (
-            "Its job just finished. "
-          )}
-          {ask.action === "stop"
-            ? "Stopping now cancels a running job in GitHub."
-            : "Changing how it starts restarts the runner and cancels a running job."}
+          {ask.warning.job ? <>It’s running <span className="code ink">{ask.warning.job}</span>. </> :
+            ask.warning.busy ? "GitHub reports this runner is busy. " : "RunnerDeck couldn’t verify that this runner is idle. "}
+          Continuing can cancel an active job.
+          {ask.action==="destroy" && " This permanently deletes the runner and its workspace."}
         </Dialog>
       )}
       {ask?.kind === "remove" && asked && (

@@ -18,7 +18,14 @@ async function setUp(input: Registration, more: boolean, again: boolean) {
       (r) => r.registered && sameLabel(r.id, `${repo}/${name}`),
     );
     if (found) {
-      if (service && !found.service) await runAction(found, "service");
+      if (service && !found.service) {
+        if (await runAction(found, "service")) throw new Error("Review the active job before changing runner mode.");
+        // Windows re-registers a runner during conversion.
+        const updated = (await invoke<Snapshot>("snapshot")).runners.find(r=>r.id===found.id);
+        if (!updated?.service) throw new Error("Could not verify service setup.");
+        if (!updated.running) await runAction(updated, "start");
+        return;
+      }
       if (service && !found.running) await runAction(found, "start");
       return;
     }

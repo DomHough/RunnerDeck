@@ -181,6 +181,7 @@ export { invoke };
 
 
 export type RunnerAction = "start" | "stop" | "service" | "foreground" | "destroy";
-export function runAction({id,identity}:Runner, action:RunnerAction) {
-  return invoke<void>("runner_action", { id, identity, action });
+export type Interruption = {job:string|null; started:string|null; busy:boolean|null};
+export function runAction({id,identity}:Runner, action:RunnerAction,accepted?:Interruption) {
+  return invoke<Interruption|null>("runner_action", { id, identity, action,accepted });
 }
