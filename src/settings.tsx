@@ -1,3 +1,4 @@
+import { CleanupPolicy } from "./storage";
 import { PLATFORM, type Platform, type Release } from "./api";
 import type { ThemeChoice } from "./theme";
 import { Button, Segmented, Switch } from "./ui";
@@ -168,6 +169,10 @@ export function Settings({
               onChange={onTheme}
             />
           </div>
+        </section>
+        <section>
+          <h2 className="heading">Storage</h2>
+          <CleanupPolicy />
         </section>
         <section>
           <h2 className="heading">Runner folder</h2>

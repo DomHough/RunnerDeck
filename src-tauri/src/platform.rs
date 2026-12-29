@@ -157,6 +157,41 @@ mod windows;
 #[cfg(windows)]
 pub use windows::*;
 
+// Destructive cleanup requires a positive answer, including during service transitions.
+pub fn service_stopped(dir: &Path) -> Result<bool> {
+    if !dir.join(".service").try_exists().map_err(err)? {
+        return Ok(true);
+    }
+    let label = service_label(dir).ok_or("Cannot verify the configured service")?;
+    #[cfg(target_os = "macos")]
+    {
+        let list = checked(command("launchctl").arg("list"), "Check loaded services")?;
+        Ok(!list.trim().is_empty()
+            && !list
+                .lines()
+                .any(|line| line.split_whitespace().last() == Some(label.as_str())))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = command("systemctl");
+        if dir
+            .join(".runnerdeck-user-service")
+            .try_exists()
+            .map_err(err)?
+        {
+            cmd.arg("--user");
+        }
+        let state = checked(
+            cmd.args(["show", "--property=ActiveState", "--value", &label]),
+            "Check service status",
+        )?;
+        Ok(state.trim() == "inactive")
+    }
+    #[cfg(windows)]
+    {
+        Ok(windows::service_is_stopped(&label))
+    }
+}
 pub fn open_url(url: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     let mut cmd = command("open");

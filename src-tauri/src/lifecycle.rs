@@ -112,6 +112,11 @@ pub(super) fn change(
     if is_setting_up(dir) {
         return Err("This runner is still being set up".into());
     }
+    let _exclusive = if dir.join(".runner").is_file() {
+        Some(storage::lifecycle_lock(registration_id(dir, runner)?)?)
+    } else {
+        None
+    };
     match action {
         Action::Start => start(dir, runner),
         Action::Stop => stop(dir, runner),

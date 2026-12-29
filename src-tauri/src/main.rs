@@ -12,6 +12,7 @@ mod lifecycle;
 mod logs;
 mod preflight;
 mod registration;
+mod storage;
 mod store;
 use identity::{generation, identity, verify};
 mod platform;
@@ -117,7 +118,13 @@ struct Settings {
 fn home() -> Result<PathBuf> {
     dirs::home_dir().ok_or("User home directory is unavailable".into())
 }
+#[cfg(test)]
+thread_local! {static TEST_ROOT: std::cell::RefCell<Option<PathBuf>> = const {std::cell::RefCell::new(None)};}
 fn root() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = TEST_ROOT.with(|r| r.borrow().clone()) {
+        return Ok(path);
+    }
     Ok(home()?.join("runners"))
 }
 fn state_dir() -> Result<PathBuf> {
@@ -413,11 +420,18 @@ fn platform_name() -> String {
     env::consts::OS.into()
 }
 fn main() {
+    storage::completion::handle_cli();
+    storage::schedule();
     forget_downloads();
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             snapshot,
+            storage::completion::completion_hook,
+            storage::runner_storage,
+            storage::storage_policy,
+            storage::save_storage_policy,
+            storage::clean_workspace,
             register_runner,
             list_repositories,
             add_runner_labels,

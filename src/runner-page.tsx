@@ -1,3 +1,4 @@
+import { Storage } from "./storage";
 import { useState } from "react";
 import {
   labelsOf,
@@ -52,6 +53,7 @@ export function RunnerPage({
   onSignIn: () => void;
   onError: (error: string) => void;
 }) {
+  const [storage, setStorage] = useState("");
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState("");
   const state = stateOf(runner);
@@ -76,6 +78,19 @@ export function RunnerPage({
           </div>
         </div>
         <div className="row gap-2">
+          {runner.registered && (
+            <Button disabled={busy} onClick={() => setStorage(runner.identity)}>
+              Storage
+            </Button>
+          )}
+          {storage && storage === runner.identity && (
+            <Storage
+              key={runner.identity}
+              runner={runner}
+              blocked={busy || !signedIn || !!runner.current_job}
+              onClose={() => setStorage("")}
+            />
+          )}
           <Button variant="danger" disabled={busy} onClick={onRemove}>
             Remove
           </Button>

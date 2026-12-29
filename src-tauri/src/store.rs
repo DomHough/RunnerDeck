@@ -112,7 +112,7 @@ pub(super) fn entry(dir: &Path) -> Result<Arc<Entry>> {
         .clone())
 }
 
-fn directories(path: &Path, issues: &mut Vec<String>) -> Result<Vec<PathBuf>> {
+pub(super) fn directories(path: &Path, issues: &mut Vec<String>) -> Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
     for item in fs::read_dir(path).map_err(err)? {
         match item.and_then(|item| Ok((item.file_type()?, item.path()))) {
