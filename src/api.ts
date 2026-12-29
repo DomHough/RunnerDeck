@@ -21,6 +21,13 @@ export type Registration = {
   labels: string;
   service: boolean;
 };
+/** Runners being set up from one form, one after another. */
+export type Batch = Omit<Registration, "name"> & {
+  names: string[];
+  /** How many are finished. The next one is under way, or stopped with `error`. */
+  done: number;
+  error?: string;
+};
 export type Release = {
   version: string;
   url: string;

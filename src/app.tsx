@@ -5,9 +5,10 @@ import {
   invoke,
   labelsOf,
   message,
+  sameLabel,
   stateOf,
+  type Batch,
   type Platform,
-  type Registration,
   type Release,
   type Runner,
   type Snapshot,
@@ -106,6 +107,7 @@ export function App() {
   const [auth, setAuth] = useState<Auth>({ state: "checking" });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<{ id: string; action: string }>();
+  const [batch, setBatch] = useState<Batch>();
   const [ask, setAsk] = useState<Ask>();
   const [typed, setTyped] = useState("");
   const [filter, setFilter] = useState("");
@@ -252,14 +254,59 @@ export function App() {
     setTyped("");
     setAsk({ kind: "remove", id: r.id });
   };
-  const register = async (input: Registration) => {
-    let id = "";
-    const ok = await change("", "register", async () => {
-      id = (await invoke<Runner>("register_runner", { input })).id;
+  /** Sets up one runner, or finishes one that was registered before an earlier try failed. */
+  const setUp = async (
+    { repo, labels, service }: Batch,
+    name: string,
+    more: boolean,
+    again: boolean,
+  ) => {
+    if (again) {
+      const { runners } = await invoke<Snapshot>("snapshot");
+      const found = runners.find(
+        (r) => r.registered && sameLabel(r.id, `${repo}/${name}`),
+      );
+      if (found) {
+        const act = (action: string) =>
+          invoke("runner_action", { id: found.id, action });
+        if (service && !found.service) await act("service");
+        if (service && !found.running) await act("start");
+        return;
+      }
+    }
+    await invoke("register_runner", {
+      input: { repo, name, labels, service, more_copies: more },
     });
-    if (!ok) return;
-    setSelected(id);
+  };
+  const finish = ({ repo, names }: Batch, ready: number) => {
+    setBatch(undefined);
+    if (ready) setSelected(`${repo}/${names[0]}`);
     setScreen((now) => (now === "new" ? "runner" : now));
+  };
+  const register = async (plan: Batch) => {
+    if (busy) return;
+    const { names } = plan;
+    let { done } = plan;
+    setError("");
+    setBusy({ id: "", action: "register" });
+    try {
+      for (; done < names.length; done++) {
+        setBatch({ ...plan, done, error: undefined });
+        const again = !!plan.error && done === plan.done;
+        await setUp(plan, names[done], done + 1 < names.length, again);
+        await refresh().catch(() => {});
+      }
+      finish(plan, done);
+    } catch (e) {
+      await refresh().catch(() => {});
+      // One runner has nothing to carry on with, so its form is simply open again.
+      if (names.length === 1) {
+        setBatch(undefined);
+        setError(message(e));
+      } else setBatch({ ...plan, done, error: message(e) });
+    } finally {
+      setBusy(undefined);
+    }
   };
   const signOut = async () => {
     try {
@@ -311,6 +358,16 @@ export function App() {
   const notice = (
     <>
       {failure}
+      {batch?.error && (
+        <Banner
+          tone="fail"
+          title={`${batch.done} of ${batch.names.length} new runners are ready`}
+          action="Continue"
+          onAction={() => setScreen("new")}
+        >
+          {batch.names[batch.done]} couldn’t be set up.
+        </Banner>
+      )}
       {auth.state === "out" && (
         <Banner
           title="GitHub isn’t connected"
@@ -399,7 +456,7 @@ export function App() {
         </div>
       </aside>
       {/* Stays mounted while it installs, so its form is still there if that fails. */}
-      {(screen === "new" || registering) && (
+      {(screen === "new" || registering || batch) && (
         <div className="page-slot" hidden={screen !== "new"}>
           {failure && <div className="page-notice">{failure}</div>}
           <NewRunner
@@ -408,10 +465,11 @@ export function App() {
             runners={runners}
             root={snapshot?.root ?? "~/runners"}
             others={others()}
-            installing={registering}
+            batch={batch}
             blocked={!!busy && !registering}
-            onRegister={(input) => void register(input)}
+            onRegister={(plan) => void register(plan)}
             onCancel={() => setScreen("runner")}
+            onStop={(plan) => finish(plan, plan.done)}
           />
         </div>
       )}

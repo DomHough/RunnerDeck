@@ -10,6 +10,7 @@ const PATHS = {
   play: ["M5 3.5v9l7-4.5z"],
   stop: ["M4 4h8v8H4z"],
   plus: ["M8 3.5v9", "M3.5 8h9"],
+  minus: ["M3.5 8h9"],
   search: ["M7 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8z", "M10.2 10.2 13 13"],
   settings: [
     "M2.5 5h5",

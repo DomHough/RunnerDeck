@@ -294,6 +294,8 @@ ul {
   gap: 20px;
 }
 .new-steps {
+  position: sticky;
+  top: 0;
   flex: 1 1 240px;
   min-width: 0;
   max-width: 320px;
@@ -457,4 +459,87 @@ ul {
 .page-notice {
   flex: none;
   padding: 24px 32px 12px;
+}
+
+.name-and-count {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+.name-and-count > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+.name-and-count > :last-child {
+  flex: none;
+}
+.count {
+  display: flex;
+  height: 36px;
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-md);
+  background: var(--field);
+  overflow: hidden;
+}
+.count:focus-within {
+  outline: 2px solid var(--ink);
+  outline-offset: 1px;
+}
+.count button {
+  flex: none;
+  width: 36px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+}
+.count button:hover:not(:disabled) {
+  background: var(--hover);
+}
+.count button:focus-visible {
+  outline: 0;
+  background: var(--selected);
+}
+.count :disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+.count input {
+  width: 44px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--ink);
+  font: 500 14px/20px var(--font-mono);
+  text-align: center;
+}
+.steps {
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.steps li {
+  display: grid;
+  grid-template-columns: 16px 1fr auto;
+  gap: 2px 10px;
+  align-items: center;
+  color: var(--ink-soft);
+}
+.steps li[data-on="true"] {
+  color: var(--ink);
+}
+.step-failed {
+  display: flex;
+  color: var(--fail);
+}
+.step-why {
+  grid-column: 2 / 4;
 }
