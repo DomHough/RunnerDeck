@@ -160,26 +160,18 @@ pub async fn save_storage_policy(
 }
 
 // Also serialize starts and mode changes from other RunnerDeck instances.
-pub fn lifecycle_lock(agent: u64) -> Result<fs::File> {
+pub(super) fn lifecycle_lock(agent: u64) -> Result<FileLease> {
     file_lock(&format!("runner-{agent}.lock"))
 }
 
-fn policy_lock() -> Result<fs::File> {
+fn policy_lock() -> Result<FileLease> {
     file_lock("policies.lock")
 }
-fn file_lock(name: &str) -> Result<fs::File> {
+fn file_lock(name: &str) -> Result<FileLease> {
     let dir = storage_dir()?;
     fs::create_dir_all(&dir).map_err(err)?;
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(dir.join(name))
-        .map_err(err)?;
-    file.try_lock()
-        .map_err(|_| "Runner is already being managed. Try again shortly.")?;
-    Ok(file)
+    try_file_lease(&dir.join(name))?
+        .ok_or_else(|| "Runner is already being managed. Try again shortly.".into())
 }
 
 fn linked(m: &fs::Metadata) -> bool {

@@ -55,9 +55,34 @@ pub(super) fn write_json<T: Serialize>(p: &Path, value: &T) -> Result<()> {
     result
 }
 
+pub(super) struct FileLease(fs::File);
+
+impl Drop for FileLease {
+    fn drop(&mut self) {
+        // A concurrent process launch can temporarily inherit the descriptor
+        // on Unix. Closing our copy alone would leave the lock held until exec.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn try_file_lease(path: &Path) -> Result<Option<FileLease>> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(err)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(FileLease(file))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(e) => Err(err(e)),
+    }
+}
+
 // The path outlives registration, partial setup and deletion. Always acquire the
 // in-process mutex first, this lease second, then the agent lock if needed.
-fn try_installation_lock(dir: &Path) -> Result<Option<fs::File>> {
+fn try_installation_lock(dir: &Path) -> Result<Option<FileLease>> {
     #[cfg(test)]
     let root = dir
         .ancestors()
@@ -68,21 +93,10 @@ fn try_installation_lock(dir: &Path) -> Result<Option<fs::File>> {
     let root = state_dir()?.join("locks");
     fs::create_dir_all(&root).map_err(err)?;
     let name = format!("{:x}.lock", Sha256::digest(folder_key(dir)));
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(root.join(name))
-        .map_err(err)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(e) => Err(err(e)),
-    }
+    try_file_lease(&root.join(name))
 }
 
-pub(super) fn installation_lock(dir: &Path) -> Result<fs::File> {
+pub(super) fn installation_lock(dir: &Path) -> Result<FileLease> {
     try_installation_lock(dir)?.ok_or_else(|| {
         "Another RunnerDeck operation is using this installation. Try again shortly.".into()
     })
@@ -305,6 +319,21 @@ pub(super) fn discover() -> Result<Snapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lease_ends_even_if_a_duplicate_handle_remains_open() {
+        let path = env::temp_dir().join(generation());
+        let first = try_file_lease(&path).unwrap().unwrap();
+        let duplicate = first.0.try_clone().unwrap();
+        assert!(try_file_lease(&path).unwrap().is_none());
+        drop(first);
+        let second = try_file_lease(&path).unwrap().unwrap();
+        drop(duplicate);
+        assert!(try_file_lease(&path).unwrap().is_none());
+        drop(second);
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn damaged_and_busy_siblings_do_not_block_healthy_runners() {
         let store = Store {
