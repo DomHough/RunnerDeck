@@ -12,7 +12,27 @@ use std::{
 const KEYCHAIN: &str = "dev.runnerdeck.github";
 const DEFAULT_CLIENT_ID: &str = include_str!("../oauth-client-id.txt");
 static FLOW: Mutex<Option<DeviceFlow>> = Mutex::new(None);
-static SESSION_TOKEN: Mutex<Option<Credentials>> = Mutex::new(None);
+#[derive(Default)]
+struct Session {
+    token: Option<Credentials>,
+    signed_out: bool,
+    epoch: u64,
+}
+static SESSION_TOKEN: std::sync::LazyLock<Mutex<Session>> =
+    std::sync::LazyLock::new(Default::default);
+impl Session {
+    fn connect(&mut self, credentials: Credentials) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.signed_out = false;
+        self.token = Some(credentials);
+    }
+    fn disconnect(&mut self, delete: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.signed_out = true;
+        self.token = None;
+        delete()
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Credentials {
@@ -89,6 +109,8 @@ pub fn client() -> Result<Client> {
         .get_or_init(|| {
             Client::builder()
                 .user_agent("RunnerDeck")
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(Duration::from_secs(60))
                 .timeout(Duration::from_secs(30))
                 .build()
                 .map_err(err)
@@ -100,48 +122,75 @@ fn credential() -> Result<keyring::Entry> {
 }
 fn access_token() -> Result<String> {
     let mut session = SESSION_TOKEN.lock().map_err(err)?;
-    if session.is_none() {
-        let saved = match credential()?.get_password() {
-            Ok(value) => value,
-            Err(keyring::Error::NoEntry) => {
-                return Err("Sign in to GitHub in RunnerDeck first".into())
-            }
-            Err(e) => {
-                return Err(format!(
-                    "Unable to read GitHub sign-in from the system credential store: {e}"
-                ))
-            }
-        };
-        *session = Some(serde_json::from_str(&saved).unwrap_or(Credentials {
-            access_token: saved,
-            refresh_token: None,
-            expires_at: None,
-            client_id: configured_client_id(),
-        }));
-    }
-    let current = session.as_mut().unwrap();
-    if current.expired() {
-        let refresh = current
-            .refresh_token
-            .as_deref()
-            .ok_or("GitHub session expired. Sign in again.")?;
-        let data = oauth_post(
-            "oauth/access_token",
-            &[
-                ("client_id", &current.client_id),
-                ("grant_type", "refresh_token"),
-                ("refresh_token", refresh),
-            ],
-        )?;
-        let mut next = Credentials::from_response(&data, current.client_id.clone())
-            .map_err(|_| "GitHub session expired. Sign in again.")?;
-        if next.refresh_token.is_none() {
-            next.refresh_token = current.refresh_token.clone();
+    session.access_token()
+}
+impl Session {
+    fn access_token(&mut self) -> Result<String> {
+        if self.signed_out {
+            return Err("Sign in to GitHub in RunnerDeck first".into());
         }
-        next.persist();
-        *current = next;
+        if self.token.is_none() {
+            let saved = match credential()?.get_password() {
+                Ok(value) => value,
+                Err(keyring::Error::NoEntry) => {
+                    return Err("Sign in to GitHub in RunnerDeck first".into())
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Unable to read GitHub sign-in from the system credential store: {e}"
+                    ))
+                }
+            };
+            self.token = Some(serde_json::from_str(&saved).unwrap_or(Credentials {
+                access_token: saved,
+                refresh_token: None,
+                expires_at: None,
+                client_id: configured_client_id(),
+            }));
+        }
+        let current = self.token.as_mut().unwrap();
+        if current.expired() {
+            let refresh = current
+                .refresh_token
+                .as_deref()
+                .ok_or("GitHub session expired. Sign in again.")?;
+            let data = oauth_post(
+                "oauth/access_token",
+                &[
+                    ("client_id", &current.client_id),
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", refresh),
+                ],
+            )?;
+            let mut next = Credentials::from_response(&data, current.client_id.clone())
+                .map_err(|_| "GitHub session expired. Sign in again.")?;
+            if next.refresh_token.is_none() {
+                next.refresh_token = current.refresh_token.clone();
+            }
+            next.persist();
+            *current = next;
+        }
+        Ok(current.access_token.clone())
     }
-    Ok(current.access_token.clone())
+}
+
+/// Multi-request reads stay with their initiating session, even across a re-login.
+pub fn reader() -> Result<impl Fn(&str) -> Result<Value> + Sync> {
+    let mut session = SESSION_TOKEN.lock().map_err(err)?;
+    let token = session.access_token()?;
+    let epoch = session.epoch;
+    Ok(move |endpoint: &str| {
+        let check = || -> Result<()> {
+            if SESSION_TOKEN.lock().map_err(err)?.epoch != epoch {
+                return Err("GitHub session changed".into());
+            }
+            Ok(())
+        };
+        check()?;
+        let data = request(Method::GET, endpoint, &token)?;
+        check()?;
+        Ok(data)
+    })
 }
 #[derive(Debug, Serialize)]
 pub struct ApiError {
@@ -169,10 +218,6 @@ impl std::fmt::Display for ApiError {
         }
         Ok(())
     }
-}
-
-pub fn get(endpoint: &str) -> std::result::Result<Value, ApiError> {
-    request_with_body(Method::GET, endpoint, &access_token()?, None)
 }
 
 fn request_with_body(
@@ -210,6 +255,9 @@ fn request(method: Method, endpoint: &str, token: &str) -> Result<Value> {
     request_with_body(method, endpoint, token, None).map_err(err)
 }
 pub fn api(method: Method, endpoint: &str) -> Result<Value> {
+    if method == Method::GET {
+        return reader()?(endpoint);
+    }
     request(method, endpoint, &access_token()?)
 }
 pub fn add_labels(repo: &str, runner_id: u64, labels: &[&str]) -> Result<Value> {
@@ -239,46 +287,49 @@ fn label_endpoint(repo: &str, runner_id: u64, label: &str) -> Result<String> {
 pub fn remove_label(repo: &str, runner_id: u64, label: &str) -> Result<Value> {
     api(Method::DELETE, &label_endpoint(repo, runner_id, label)?)
 }
-pub fn blob(repo: &str, sha: &str) -> Result<String> {
-    text(
-        &format!("repos/{repo}/git/blobs/{sha}"),
-        "application/vnd.github.raw+json",
-        1024 * 1024,
-    )
-}
 /// A file as it is at one commit.
 pub fn file(repo: &str, path: &str, commit: &str) -> Result<String> {
-    let mut url = reqwest::Url::parse("https://api.github.com/").map_err(err)?;
+    use std::io::Read;
+    let mut url = reqwest::Url::parse("https://api.github.com/repos").map_err(err)?;
     url.path_segments_mut()
         .map_err(|_| "Invalid GitHub address")?
+        .extend(repo.split('/'))
+        .push("contents")
         .extend(path.split('/'));
-    text(
-        &format!("repos/{repo}/contents{}?ref={commit}", url.path()),
-        "application/vnd.github.raw+json",
-        1024 * 1024,
-    )
-}
-/// A finished job's whole log. GitHub answers with a redirect to storage, which gets no token.
-pub fn job_log(repo: &str, job: u64) -> Result<String> {
-    text(
-        &format!("repos/{repo}/actions/jobs/{job}/logs"),
-        "application/vnd.github+json",
-        64 * 1024 * 1024,
-    )
-}
-fn text(endpoint: &str, accept: &str, limit: u64) -> Result<String> {
-    use std::io::Read;
+    url.query_pairs_mut().append_pair("ref", commit);
     let response = client()?
-        .get(format!("https://api.github.com/{endpoint}"))
-        .header("Accept", accept)
+        .get(url)
+        .header("Accept", "application/vnd.github.raw+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .bearer_auth(access_token()?)
         .send()
         .and_then(|r| r.error_for_status())
         .map_err(http_error)?;
+    const LIMIT: u64 = 1024 * 1024;
     let mut text = Vec::new();
-    response.take(limit).read_to_end(&mut text).map_err(err)?;
-    Ok(String::from_utf8_lossy(&text).into_owned())
+    response
+        .take(LIMIT + 1)
+        .read_to_end(&mut text)
+        .map_err(err)?;
+    if text.len() as u64 > LIMIT {
+        return Err("Workflow exceeds the size limit".into());
+    }
+    String::from_utf8(text).map_err(err)
+}
+/// Stream the job log. GitHub redirects to storage, which gets no token.
+pub fn job_log(repo: &str, job: u64) -> Result<impl std::io::Read> {
+    use std::io::Read;
+    let response = client()?
+        .get(format!(
+            "https://api.github.com/repos/{repo}/actions/jobs/{job}/logs"
+        ))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .bearer_auth(access_token()?)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(http_error)?;
+    Ok(response.take(64 * 1024 * 1024))
 }
 pub fn repositories() -> Result<Vec<String>> {
     let token = access_token()?;
@@ -424,7 +475,7 @@ pub fn poll() -> Result<Poll> {
             .to_owned();
         let credentials = Credentials::from_response(&data, flow.client_id.clone())?;
         let persistent = credentials.persist();
-        *SESSION_TOKEN.lock().map_err(err)? = Some(credentials);
+        SESSION_TOKEN.lock().map_err(err)?.connect(credentials);
         *guard = None;
         return Ok(Poll::Connected { login, persistent });
     }
@@ -448,18 +499,32 @@ pub fn cancel() -> Result<()> {
     Ok(())
 }
 pub fn sign_out() -> Result<()> {
-    cancel()?;
-    *SESSION_TOKEN.lock().map_err(err)? = None;
-    match credential()?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(err(e)),
-    }
+    let mut flow = FLOW.lock().map_err(err)?;
+    *flow = None;
+    SESSION_TOKEN
+        .lock()
+        .map_err(err)?
+        .disconnect(|| match credential()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(err(e)),
+        })
+}
+
+#[test]
+fn failed_credential_deletion_does_not_restore_session() {
+    let mut session = Session::default();
+    let epoch = session.epoch;
+    assert!(session
+        .disconnect(|| Err("keychain locked".into()))
+        .is_err());
+    assert_ne!(session.epoch, epoch);
+    assert!(session.access_token().unwrap_err().starts_with("Sign in"));
 }
 
 #[cfg(test)]
 pub fn set_test_token() {
     if let Ok(token) = std::env::var("RUNNERDECK_TEST_TOKEN") {
-        *SESSION_TOKEN.lock().unwrap() = Some(Credentials {
+        SESSION_TOKEN.lock().unwrap().connect(Credentials {
             access_token: token,
             refresh_token: None,
             expires_at: None,
@@ -508,4 +573,30 @@ mod tests {
             assert!(end(label).is_err());
         }
     }
+}
+
+#[test]
+fn access_waits_for_credential_deletion() {
+    use std::sync::mpsc::channel;
+    let session = Mutex::new(Session::default());
+    std::thread::scope(|scope| {
+        let (started, ready) = channel();
+        let (release, finish) = channel();
+        let session = &session;
+        scope.spawn(move || {
+            session
+                .lock()
+                .unwrap()
+                .disconnect(|| {
+                    started.send(()).unwrap();
+                    finish.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap()
+        });
+        ready.recv().unwrap();
+        assert!(session.try_lock().is_err());
+        release.send(()).unwrap();
+        assert!(session.lock().unwrap().access_token().is_err());
+    });
 }

@@ -93,6 +93,10 @@ fn only_worker_can_complete_and_next_job_sees_finished_cleanup() {
     assert!(out.find("finished workspace cleanup").unwrap() < out.find("next-job").unwrap());
     assert!(!out.contains(".runnerdeck-clean-"));
     assert!(runner.join(".runner").exists());
+    assert_eq!(
+        fs::read_to_string(policy.with_file_name("cleaned-42.json")).unwrap(),
+        "1"
+    );
     fs::remove_dir_all(home).unwrap();
 }
 

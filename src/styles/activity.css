@@ -103,6 +103,9 @@
   min-height: 0;
   height: auto;
 }
+.activity-history:not([hidden]) {
+  display: contents;
+}
 .activity-head {
   flex: none;
   display: flex;

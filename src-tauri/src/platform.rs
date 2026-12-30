@@ -205,3 +205,65 @@ pub fn open_url(url: &str) -> Result<()> {
     };
     checked(cmd.arg(url), "Open browser").map(|_| ())
 }
+
+/// One service-manager listing per scope per dashboard refresh. Mutations
+/// always query the service directly.
+#[derive(Default)]
+pub(crate) struct ServiceSnapshot {
+    #[cfg(unix)]
+    scopes: std::collections::BTreeMap<bool, Option<std::collections::BTreeSet<String>>>,
+}
+
+impl ServiceSnapshot {
+    #[cfg(windows)]
+    pub(crate) fn running(&mut self, dir: &Path) -> bool {
+        service_running(dir)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn running(&mut self, dir: &Path) -> bool {
+        let Some(label) = service_label(dir) else {
+            return false;
+        };
+        let user = cfg!(target_os = "linux") && dir.join(".runnerdeck-user-service").is_file();
+        let active = self.scopes.entry(user).or_insert_with(|| {
+            #[cfg(target_os = "macos")]
+            let listing = checked(command("launchctl").arg("list"), "List launch agents").ok()?;
+            #[cfg(target_os = "linux")]
+            let listing = {
+                let mut cmd = command("systemctl");
+                if user {
+                    cmd.arg("--user");
+                }
+                checked(
+                    cmd.args([
+                        "list-units",
+                        "--type=service",
+                        "--state=active,reloading",
+                        "--no-legend",
+                        "--plain",
+                        "--no-pager",
+                        "--full",
+                    ]),
+                    "List services",
+                )
+                .ok()?
+            };
+            Some(
+                listing
+                    .lines()
+                    .filter_map(|s| {
+                        #[cfg(target_os = "macos")]
+                        let name = s.split_whitespace().last()?;
+                        #[cfg(target_os = "linux")]
+                        let name = s.split_whitespace().next()?;
+                        name.starts_with("actions.runner.").then(|| name.to_owned())
+                    })
+                    .collect(),
+            )
+        });
+        active
+            .as_ref()
+            .map_or_else(|| service_running(dir), |labels| labels.contains(&label))
+    }
+}

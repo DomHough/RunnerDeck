@@ -189,7 +189,8 @@ function CompletionHook({ runner }: { runner: Runner }) {
       <p className="soft">
         The runner waits for cleanup before accepting another job. Changes apply
         on the next runner start. Keep the RunnerDeck executable in place. The
-        app can be closed.
+        app can be closed. With a third-party hook, the open app can still clean
+        stopped runners after GitHub confirms they are offline and idle.
       </p>
       {message && <p role="status">{message}</p>}
     </div>
@@ -208,10 +209,12 @@ function size(bytes: number) {
 export function Storage({
   runner,
   blocked,
+  status,
   onClose,
 }: {
   runner: Runner;
   blocked: boolean;
+  status: string;
   onClose: () => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -221,6 +224,12 @@ export function Storage({
     el?.showModal();
     return () => el?.close();
   }, []);
+  type Details = {
+    present: boolean;
+    detached: string[];
+    last_attempt: string | null;
+  };
+  const [details, setDetails] = useState<Details>();
   const [available, setAvailable] = useState<number | null>(null);
   const [usage, setUsage] = useState<Usage>();
   const [scanning, setScanning] = useState(false);
@@ -231,10 +240,13 @@ export function Storage({
     setScanning(true);
     setConfirm(false);
     try {
-      const { available, ...bytes } = await invoke<
-        Usage & { available: number | null }
-      >("runner_storage", { id: runner.id, expected: runner.identity });
+      const { available, present, detached, last_attempt, ...bytes } =
+        await invoke<Usage & Details & { available: number | null }>(
+          "runner_storage",
+          { id: runner.id, expected: runner.identity },
+        );
       setAvailable(available);
+      setDetails({ present, detached, last_attempt });
       setUsage(bytes);
     } catch (e) {
       setNotice(String(e));
@@ -341,6 +353,15 @@ export function Storage({
       )}
       <CleanupPolicy runner={runner} />
       <CompletionHook runner={runner} />
+      <p className="soft">{status}</p>
+      {details?.last_attempt && (
+        <p>Last cleanup result · {details.last_attempt}</p>
+      )}
+      {details?.detached?.map((path) => (
+        <p className="wrap" key={path}>
+          Files retained for recovery at <code>{path}</code>
+        </p>
+      ))}
       <strong>Manual cleanup{workspace ? " · " + size(workspace) : ""}</strong>
       <p className="soft">
         Deletes all checkouts, build files and local changes in{" "}
@@ -365,7 +386,14 @@ export function Storage({
         )}
         <button
           className="rd-btn rd-btn-danger"
-          disabled={runner.running || blocked || busy || scanning || !workspace}
+          disabled={
+            runner.running ||
+            blocked ||
+            busy ||
+            scanning ||
+            !usage ||
+            !details?.present
+          }
           onClick={() => (confirm ? void clean() : setConfirm(true))}
         >
           {busy

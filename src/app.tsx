@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Performance } from "./Performance";
 import { useUpdates } from "./updates";
 import { useSnapshot } from "./snapshot";
 import { Session, createSession } from "./session";
@@ -36,7 +37,8 @@ import {
   TextField,
 } from "./ui";
 
-type Screen = "runner" | "queue" | "new" | "settings" | "sign-in";
+type Screen =
+  "performance" | "runner" | "queue" | "new" | "settings" | "sign-in";
 type Page =
   | { kind: Screen }
   | { kind: "repo"; repo: string }
@@ -90,10 +92,22 @@ export function App() {
   const session = useMemo(() => createSession(login), [login]);
   const { runners, runner, selected, setSelected, snapshot, refresh } =
     useSnapshot(signedIn, setError);
+  useEffect(() => {
+    if (!snapshot || !session.history.size) return;
+    const identities = new Set(snapshot.runners.map((r) => r.identity));
+    for (const id of session.history.keys()) {
+      if (!identities.has(id)) session.history.delete(id);
+    }
+  }, [snapshot, session]);
+  const registered = runners.filter((r) => r.registered);
+  const authRevision = useRef(0);
   const checkAuth = async () => {
+    const ticket = ++authRevision.current;
     try {
-      setAuth({ state: "in", login: await invoke<string>("auth_status") });
+      const login = await invoke<string>("auth_status");
+      if (authRevision.current === ticket) setAuth({ state: "in", login });
     } catch (e) {
+      if (authRevision.current !== ticket) return;
       const text = message(e);
       setAuth(
         typeof e === "object" && e !== null && "offline" in e && e.offline
@@ -291,9 +305,10 @@ export function App() {
     else setScreen("runner");
   };
   const signOut = async () => {
+    ++authRevision.current;
+    setAuth({ state: "out" });
     try {
       await invoke("sign_out");
-      setAuth({ state: "out" });
     } catch (e) {
       setError(message(e));
     }
@@ -317,6 +332,7 @@ export function App() {
       <SignIn
         platform={platform}
         onConnected={(login, persistent) => {
+          ++authRevision.current;
           setAuth({ state: "in", login });
           setScreen(afterSignIn.current);
           if (!persistent)
@@ -408,7 +424,7 @@ export function App() {
               <div className="heading">RunnerDeck</div>
               <div className="small soft">
                 {runners.length
-                  ? `${runners.filter((r) => r.running).length} of ${runners.length} running`
+                  ? `${registered.filter((r) => r.running).length} of ${registered.length} running${registered.length < runners.length ? " · " + (runners.length - registered.length) + " incomplete" : ""}`
                   : pending.length
                     ? "Setting up your first runner"
                     : "No runners yet"}
@@ -433,6 +449,15 @@ export function App() {
               <span className="small soft">
                 {!!queued && `${queued} waiting`}
               </span>
+            </button>
+            <button
+              type="button"
+              className="nav"
+              aria-current={screen === "performance" ? "page" : undefined}
+              onClick={() => setScreen("performance")}
+            >
+              <Icon name="prompt" />
+              <span>Performance</span>
             </button>
           </div>
           <div className="rail-find">
@@ -557,6 +582,13 @@ export function App() {
             )}
           </div>
         )}
+        {screen === "performance" && (
+          <main className="page scroll">
+            {notice}
+            <h1>Performance</h1>
+            <Performance ids={registered.map((r) => r.id)} />
+          </main>
+        )}
         {screen === "settings" && (
           <Settings
             login={auth.state === "in" ? auth.login : ""}
@@ -639,11 +671,13 @@ export function App() {
             title={`${ask.action === "destroy" ? "Remove" : ask.action === "stop" ? "Stop" : "Restart"} ${asked.id}?`}
             cancel="Keep running"
             confirm={
-              ask.action === "destroy"
-                ? "Remove runner"
-                : ask.action === "stop"
-                  ? "Stop anyway"
-                  : "Restart anyway"
+              ask.warning.busy
+                ? "Check again"
+                : ask.action === "destroy"
+                  ? "Remove runner"
+                  : ask.action === "stop"
+                    ? "Stop anyway"
+                    : "Restart anyway"
             }
             busy={busy.has(asked.id)}
             onCancel={dismiss}
@@ -659,7 +693,9 @@ export function App() {
             ) : (
               "RunnerDeck couldn’t verify that this runner is idle. "
             )}
-            Continuing can cancel an active job.
+            {ask.warning.busy
+              ? "Wait until the job finishes."
+              : "Continuing can cancel an active job."}
             {ask.action === "destroy" &&
               " This permanently deletes the runner and its workspace."}
           </Dialog>

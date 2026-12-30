@@ -1,5 +1,4 @@
 //! Which runner labels a repository's workflows ask for in `runs-on`.
-use super::{err, github, repo_parts, Result};
 use serde::Serialize;
 use serde_yaml_ng::Value;
 
@@ -17,45 +16,6 @@ pub struct Requirement {
     known: bool,
 }
 
-pub fn requirements(repo: &str) -> Result<Vec<Requirement>> {
-    repo_parts(repo)?;
-    let listing = match github::get(&format!("repos/{repo}/contents/.github/workflows")) {
-        Ok(listing) => listing,
-        Err(error) if error.status == Some(404) => return Ok(Vec::new()),
-        Err(error) => return Err(err(error)),
-    };
-    let files: Vec<(String, String)> = listing
-        .as_array()
-        .ok_or("Invalid GitHub workflows response")?
-        .iter()
-        .filter(|entry| entry["type"] == "file")
-        .filter_map(|entry| {
-            let name = entry["name"].as_str()?;
-            let sha = entry["sha"].as_str()?;
-            ((name.ends_with(".yml") || name.ends_with(".yaml"))
-                && sha.chars().all(|c| c.is_ascii_hexdigit()))
-            .then(|| (name.to_owned(), sha.to_owned()))
-        })
-        .collect();
-    let mut all = Vec::new();
-    for batch in files.chunks(8) {
-        let texts: Vec<Result<String>> = std::thread::scope(|scope| {
-            let reads: Vec<_> = batch
-                .iter()
-                .map(|(_, sha)| scope.spawn(move || github::blob(repo, sha)))
-                .collect();
-            reads
-                .into_iter()
-                .map(|read| read.join().unwrap_or(Err("Could not read workflow".into())))
-                .collect()
-        });
-        for ((name, _), text) in batch.iter().zip(texts) {
-            all.extend(parse(name, &text?));
-        }
-    }
-    Ok(all)
-}
-
 /// Whether a workflow could need a self-hosted runner. `read` gets a workflow it calls from the
 /// same repository. In doubt it does.
 pub fn may_need_own_runner(
@@ -66,12 +26,12 @@ pub fn may_need_own_runner(
     let Some(text) = read(path) else {
         return true;
     };
-    if !parse("", &text).is_empty() {
-        return true;
-    }
     let Ok(workflow) = serde_yaml_ng::from_str::<Value>(&text) else {
         return true;
     };
+    if !requirements_in("", &workflow).is_empty() {
+        return true;
+    }
     let jobs = workflow.get("jobs").and_then(Value::as_mapping);
     jobs.into_iter()
         .flat_map(|jobs| jobs.values())
@@ -83,7 +43,12 @@ pub fn may_need_own_runner(
         })
 }
 
+#[cfg(test)]
 fn parse(file: &str, text: &str) -> Vec<Requirement> {
+    requirements_in(file, &serde_yaml_ng::from_str(text).unwrap_or(Value::Null))
+}
+
+fn requirements_in(file: &str, workflow: &Value) -> Vec<Requirement> {
     // GitHub uses the path for a workflow without a name.
     let path = format!(".github/workflows/{file}");
     let unreadable = || {
@@ -94,9 +59,6 @@ fn parse(file: &str, text: &str) -> Vec<Requirement> {
             labels: Vec::new(),
             known: false,
         }]
-    };
-    let Ok(workflow) = serde_yaml_ng::from_str::<Value>(text).map_err(err) else {
-        return unreadable();
     };
     let name = workflow
         .get("name")
@@ -437,4 +399,13 @@ jobs:
             "ubuntu-24-build".into()
         ]));
     }
+}
+
+#[test]
+fn mixed_selectors_are_not_hosted_only() {
+    assert!(!hosted_only(&[
+        "self-hosted".into(),
+        "ubuntu-24-build".into()
+    ]));
+    assert!(hosted_only(&["ubuntu-slim".into()]));
 }

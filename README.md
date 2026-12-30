@@ -143,6 +143,26 @@ On GitHub, open **Actions → RunnerDeck demo → Run workflow**. Select the def
 
 Runner folders live under `~/runners/owner/repo/runner-name` on macOS and Linux, or `%USERPROFILE%\runners\owner\repo\runner-name` on Windows. RunnerDeck can discover existing standard runners in this layout when their registered repository and name match. Stop externally launched foreground runners before adopting them.
 
+Local process state and GitHub availability appear separately. RunnerDeck checks the selected registration on job transitions, on focus, when opening Storage and every 30 seconds while visible and signed in. Results expire after 45 seconds. Before stopping, changing startup mode or removing a runner, RunnerDeck checks again. A busy job blocks the action. If status is unavailable, you must explicitly confirm that you want to proceed. Windows mode changes also need the current labels. A new job can start after a check.
+
+### Workflow labels
+
+While registering a runner or using **Labels → Add**, expand **Workflow sources** to see jobs and matrix variants on the repository’s default branch. Source links open the scanned commit. **Refresh workflows** requests a new scan. The scanner reads up to 50 files, 256 KB each and 2 MB total. It expands up to 256 variants per matrix and 1,024 overall. A partial scan shows a warning. Repeated requests share an in-memory cache of up to eight repositories per account.
+
+All required labels must match one runner. Review suggestions before confirming that you trust the workflows and the machine supports the label. Groups, reusable workflows, dynamic expressions and custom selectors without an explicit self-hosted target may require manual review. **Recent job labels** shows up to 100 jobs from each of the three most recent runs, which can include other branches. These observations never add labels.
+
+### Runner output
+
+The terminal loads when you open **Runner output**. It keeps 2,000 lines of scrollback and reads at most 64 KiB from each of the four most recently modified sources per request. Use **Older sources** to page through earlier files and **Back to live** to resume. On Windows services, **Import events** requests recent service events separately. RunnerDeck rotates its own logs at the next start after they reach 16 MiB and keeps one previous copy. Logs can exceed that threshold during a long run.
+
+## Performance
+
+Open **Performance** in the sidebar for CPU, memory, swap and active worker elapsed times. The panel samples the machine about every three seconds while visible. Hiding the window pauses dashboard and terminal polling. Services and scheduled cleanup continue independently. It counts visible GitHub Runner.Worker processes, including workers outside the managed installations. If the executable path cannot be matched to a local runner, the worker appears as unmapped.
+
+Set **Job target** to see a warning when the active count exceeds it. **Shared** budgets half the logical cores for Cargo. **Dedicated** budgets all but one. The estimate divides this budget by the larger of the target and active counts, with at least one build slot per job. These locally saved preferences guide manual tuning. They leave runner services, workflow configuration and scheduling unchanged.
+
+Filter **Recent jobs** by runner to compare outcomes and durations. The panel checks the six newest local worker diagnostics per runner and shows up to five completed jobs. Duration spans worker startup to the recorded job result, excluding queue time. Missing, rotated or incomplete logs can leave gaps. History refreshes when the active worker list changes and roughly every 30 seconds. The UI receives timing and outcome fields only, with no raw diagnostic text.
+
 ## Runner storage
 
 Open **Storage** on the selected runner’s page to measure local files. Sizes are logical bytes, so hard links, sparse files and compression can affect how much disk space you recover. The breakdown groups common build and dependency directories, remaining workspace files, tools and actions, local logs, and other installation files. It excludes caches and logs outside the runner installation. When the volume reports less than 10 GiB free, the storage panel warns you.
@@ -160,18 +180,20 @@ Choose a default under **Settings → Default workspace cleanup**. Each runner c
 
 In **Storage**, choose **After each job** or **Workspace over**, save the policy and select **Enable hook**. Restart the runner once after its current job finishes. The hook takes effect on the next listener start. Changing the policy thereafter needs no restart. **Disable hook** removes the setting and leaves an inactive script for any listener still using the old path. Restart to unload it.
 
-RunnerDeck adds `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` to the runner’s `.env` and preserves other entries. An existing third-party completion hook must be resolved separately. The script invokes the RunnerDeck executable directly, so keep it at the same path and run the service as the user who configured it. The desktop window can stay closed. Reconfigure the hook after moving the executable or re-registering the runner.
+RunnerDeck adds `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` to the runner’s `.env` and preserves other entries. RunnerDeck leaves third-party hooks untouched. The desktop scheduler can still clean a stopped runner with a third-party hook. The script invokes the RunnerDeck executable directly, so keep it at the same path and run the service as the user who configured it. The desktop window can stay closed. Reconfigure the hook after moving the executable or re-registering the runner.
 
 GitHub [runs the completion script synchronously](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/run-scripts) after workflow steps and before finishing the job. RunnerDeck verifies the calling worker and registration, moves the repository workspace aside, and waits for deletion to finish before returning. Cleanup time counts toward the job. A failed helper prints a warning and returns without changing the workflow result. Forced cancellation or a filesystem error can leave a detached `.runnerdeck-clean-*` directory. Inspect it while stopped. If the worker never reaches the hook, no cleanup occurs on that run.
 
 The desktop scheduler checks roughly once a minute while open. It skips hook-managed job and size policies, including before the first restart. Inactivity cleanup always waits for a stopped runner. Manual and scheduled cleanup require a stopped local runner and fresh GitHub confirmation that it is offline with no active job. Sign in for verification. RunnerDeck never stops a runner for cleanup.
+
+Cleanup checks the repository workspace without walking unrelated tool caches. It checks the files again after the GitHub request, then verifies the detached tree before removing it. A change detected during verification leaves the files in place or in a recovery directory. **Storage** lists detached folders and the last recorded cleanup result. Empty files and directories count as a workspace even at zero bytes. Hook and desktop cleanup share a completed-job marker. Keep local edits outside automatically cleaned workspaces. An unrelated program can still write after the last check.
 
 ## Troubleshooting
 
 - **Repository missing?** Check that you signed in to the right GitHub account, have admin access and can use the OAuth app in that organization.
 - **Job stuck in the queue?** Check the runner is online and has every label in `runs-on`. A job targeting `ubuntu-latest` uses a GitHub-hosted machine. Use the [test job](#run-a-test-job) to check your local setup. Dynamic labels and runner groups may only be known when GitHub schedules a job.
 - **Works manually but fails as a service?** Check the service account’s file access and executable search path. On Linux, check that systemd user services are available. On Windows, changing service mode re-registers the runner.
-- **Missing output?** Local step logs can arrive in batches. Check **Runner output** for listener errors and **Open in GitHub** for the complete job log.
+- **Missing output?** Local step logs can arrive in batches. The step preview shows up to 400 lines and 512 KiB. Check **Runner output** for listener errors and **Open in GitHub** for the complete job log.
 
 ## License
 

@@ -7,7 +7,13 @@ import {
   type Platform,
   type Batch,
 } from "./api";
-import { LabelChips, LabelPicker, useWorkflows, withLabels } from "./labels";
+import {
+  LabelChips,
+  LabelPicker,
+  useWorkflows,
+  withLabels,
+  validLabels,
+} from "./labels";
 import { Button, Icon, Segmented, TextField } from "./ui";
 
 export const MODES = [
@@ -319,6 +325,7 @@ export function NewRunner({
   const suggested = nextName(repo, used);
   const value = typedName ?? suggested;
   const name = value.trim();
+  const draftValid = validLabels(draft);
   const inRepo = usedIn(repo, used);
   const names = copyNames(name, count, inRepo);
   const taken =
@@ -344,7 +351,7 @@ export function NewRunner({
           className="new-form"
           onSubmit={(e) => {
             e.preventDefault();
-            if (!repo || !name || nameError) return;
+            if (!repo || !name || nameError || !draftValid) return;
             const all = withLabels(labels, machine, draft);
             onRegister({
               repo,
@@ -354,7 +361,16 @@ export function NewRunner({
             });
           }}
         >
-          <RepoField value={repo} onChange={setRepo} />
+          <RepoField
+            value={repo}
+            onChange={(next) => {
+              if (repo !== next) {
+                setLabels([]);
+                setDraft("");
+              }
+              setRepo(next);
+            }}
+          />
           <div className="rd-field">
             <div className="name-and-count">
               <TextField
@@ -441,7 +457,7 @@ export function NewRunner({
             <Button
               type="submit"
               variant="primary"
-              disabled={!repo || !name || !!nameError}
+              disabled={!repo || !name || !!nameError || !draftValid}
             >
               {count > 1 ? `Register ${count} runners` : "Register runner"}
             </Button>

@@ -1,3 +1,4 @@
+import { useVisible } from "./visibility";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke, message, type Snapshot } from "./api";
 
@@ -9,11 +10,16 @@ export function useSnapshot(
   const [selected, setSelected] = useState("");
   const runners = snapshot?.runners ?? [];
   const runner = runners.find((r) => r.id === selected);
+  const visible = useVisible();
+  const previous = useRef("");
   const latest = useRef(0);
   const refresh = useCallback(async () => {
     const request = ++latest.current;
-    const result = await invoke<Snapshot>("snapshot");
-    if (request !== latest.current) return;
+    const result = await invoke<Snapshot | null>("snapshot", {
+      known: previous.current || null,
+    });
+    if (request !== latest.current || !result) return;
+    previous.current = result.revision ?? "";
     setSnapshot(result);
     setSelected((old) =>
       result.runners.some((r) => r.id === old)
@@ -22,6 +28,7 @@ export function useSnapshot(
     );
   }, []);
   useEffect(() => {
+    if (!visible) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     let failed = "";
@@ -42,24 +49,14 @@ export function useSnapshot(
       live = false;
       clearTimeout(timer);
     };
-  }, [refresh, setError]);
-  // Labels can be changed on GitHub too, so look when a runner is opened.
-  const selectedId = runner?.registered ? runner.id : "";
-  const identity = runner?.identity;
-  useEffect(() => {
-    if (!selectedId || !signedIn) return;
-    invoke("sync_labels", { id: selectedId })
-      .then(refresh)
-      .catch(() => {});
-  }, [selectedId, identity, signedIn, refresh]);
-
+  }, [refresh, setError, visible]);
   // Notes where each running job is on GitHub, so history can link to it later.
   const unlinked = runners
     .filter((r) => r.running && r.current_job && !r.current_link)
     .map((r) => r.id)
     .join("\n");
   useEffect(() => {
-    if (!unlinked || !signedIn) return;
+    if (!visible || !unlinked || !signedIn) return;
     const look = () =>
       unlinked
         .split("\n")
@@ -72,7 +69,7 @@ export function useSnapshot(
       clearTimeout(first);
       clearInterval(again);
     };
-  }, [unlinked, signedIn]);
+  }, [unlinked, signedIn, visible]);
 
   return { runners, runner, selected, setSelected, snapshot, refresh };
 }

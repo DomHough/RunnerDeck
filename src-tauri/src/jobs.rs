@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 const KEEP: usize = 100;
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, Hash)]
 pub struct Finished {
     pub at: String,
     pub name: String,
@@ -40,26 +40,26 @@ pub enum Event {
 /// They are the source on Windows and Linux, the listener's console output is on macOS.
 pub fn parse(line: &str, diagnostics: bool) -> Option<(String, Event)> {
     let line = line.trim_end();
-    let at: String = line
+    // Most log lines are diagnostics. Allocate a timestamp only for an event.
+    let at = line
         .trim_start_matches(['[', '\u{feff}'])
-        .chars()
-        .take(20)
-        .collect();
-    if at.len() != 20 || !at.ends_with('Z') || !at.starts_with(|c: char| c.is_ascii_digit()) {
+        .get(..20)
+        .unwrap_or_default();
+    if !at.is_ascii() || !at.ends_with('Z') || !at.starts_with(|c: char| c.is_ascii_digit()) {
         // Lines without a timestamp are still counted when they report a result.
         return finished(line, diagnostics).map(|event| (String::new(), event));
     }
     if let Some(event) = finished(line, diagnostics) {
-        return Some((at, event));
+        return Some((at.to_owned(), event));
     }
     if diagnostics && !line.contains("] WRITE LINE: ") {
         return None;
     }
     if line.ends_with("Z: Listening for Jobs") {
-        return Some((at, Event::Listening));
+        return Some((at.to_owned(), Event::Listening));
     }
     let (_, name) = line.split_once("Z: Running job: ")?;
-    Some((at, Event::Started(name.trim().to_owned())))
+    Some((at.to_owned(), Event::Started(name.trim().to_owned())))
 }
 fn finished(line: &str, diagnostics: bool) -> Option<Event> {
     let (name, result) = if diagnostics {
@@ -75,6 +75,46 @@ fn finished(line: &str, diagnostics: bool) -> Option<Event> {
         name,
         result: result.trim().to_owned(),
     })
+}
+
+/// Count every completion, but avoid retaining the entire backlog just to
+/// rebuild the last KEEP jobs. Files can arrive out of chronological order.
+#[derive(Default)]
+pub struct Events {
+    pending: Vec<(String, Event)>,
+    finishes: usize,
+}
+impl Events {
+    pub fn read(&mut self, text: &str, diagnostic: bool) -> u64 {
+        let mut count = 0;
+        for (at, event) in text.lines().filter_map(|line| parse(line, diagnostic)) {
+            if matches!(event, Event::Finished { .. }) {
+                self.finishes += 1;
+                count += 1;
+            }
+            self.pending.push((at, event));
+            if self.finishes == KEEP * 2 {
+                self.pending.sort_by(|a, b| a.0.cmp(&b.0));
+                // Keep one preceding finish to reset the current job and its
+                // link. Earlier events can no longer affect a retained job.
+                let (boundary, _) = self
+                    .pending
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, (_, e))| matches!(e, Event::Finished { .. }))
+                    .nth(KEEP)
+                    .unwrap();
+                self.pending.drain(..boundary);
+                self.finishes = KEEP + 1;
+            }
+        }
+        count
+    }
+
+    pub fn apply_to(self, history: &mut History) {
+        history.apply(self.pending);
+    }
 }
 
 impl History {
@@ -197,6 +237,52 @@ mod tests {
         history.set_link("2026-12-29 08:02:00Z", link(2));
         let links: Vec<_> = history.recent.iter().map(|job| job.link.clone()).collect();
         assert_eq!(links, [Some(link(1)), Some(link(2))]);
+    }
+
+    #[test]
+    fn large_out_of_order_backlog_matches_a_full_stable_sort() {
+        let mut compact = Events::default();
+        let mut all = Vec::new();
+        let mut count = 0;
+        // Read newer files first, with overlapping timestamps and same-second
+        // starts and finishes. A final start must still belong to the next job.
+        for part in (0..8).rev() {
+            let mut text = String::new();
+            for i in 0..300 {
+                let minute = (part * 120 + i) / 2;
+                let at = format!("2026-12-29 {:02}:{:02}:00Z", minute / 60, minute % 60);
+                text.push_str(&format!("{at}: Running job: job-{part}-{i}\n"));
+                text.push_str(&format!(
+                    "{at}: Job job-{part}-{i} completed with result: Succeeded\n"
+                ));
+            }
+            if part == 7 {
+                text.push_str("2026-12-29 23:15:35Z: Running job: still running\n");
+            }
+            all.extend(text.lines().filter_map(|line| parse(line, false)));
+            count += compact.read(&text, false);
+            assert!(compact.pending.len() <= 4 * KEEP);
+        }
+        let mut expected = History {
+            link: Some(Link {
+                url: "https://github.com/a/b/actions/runs/1/job/1".into(),
+                workflow: "old".into(),
+                branch: "main".into(),
+                queued: None,
+            }),
+            ..Default::default()
+        };
+        let mut actual = expected.clone();
+        expected.apply(all);
+        compact.apply_to(&mut actual);
+        assert_eq!(count, 2400);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.current.as_deref(), Some("still running"));
+        assert_eq!(actual.recent.len(), KEEP);
+        assert!(actual
+            .recent
+            .iter()
+            .all(|job| job.link.is_none() && job.started.is_some()));
     }
 
     #[test]

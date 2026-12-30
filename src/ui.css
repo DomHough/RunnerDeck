@@ -140,11 +140,6 @@
   font: 450 13px/18px var(--font-mono);
   margin-left: 2px;
 }
-.rd-orbit {
-  transform-origin: 7px 7px;
-  animation: rd-turn 1.8s linear infinite;
-}
-
 .rd-row {
   display: flex;
   align-items: center;
@@ -641,8 +636,7 @@
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .rd-spin,
-  .rd-orbit {
+  .rd-spin {
     animation: none;
   }
   .rd-switch-thumb {

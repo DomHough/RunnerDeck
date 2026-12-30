@@ -66,8 +66,15 @@ pub(super) fn custom_labels(response: &Value) -> Result<String> {
             Some("custom") => custom.push(
                 label["name"]
                     .as_str()
-                    .filter(|name| !name.is_empty())
-                    .ok_or("Missing custom label name")?,
+                    .filter(|name| {
+                        !name.is_empty()
+                            && name.trim() == *name
+                            && !name.contains(',')
+                            && validate_labels(name).is_ok()
+                    })
+                    .ok_or(
+                        "Cannot preserve a GitHub custom label exactly. Check labels on GitHub.",
+                    )?,
             ),
             _ => return Err("Unknown runner label type".into()),
         }
@@ -78,28 +85,58 @@ pub(super) fn custom_labels(response: &Value) -> Result<String> {
 #[test]
 fn malformed_live_labels_must_not_be_silently_dropped() {
     use serde_json::json;
+    for name in ["x,y", " bad", "unusual:label"] {
+        assert!(custom_labels(&json!({"labels":[{"type":"custom","name":name}]})).is_err());
+    }
     assert!(custom_labels(&json!({"labels":[{"type":"custom"}]})).is_err());
     assert_eq!(custom_labels(&json!({"labels":[{"type":"read-only","name":"Windows"},{"type":"custom","name":"Build"}]})).unwrap(),"Build");
 }
 
-/// Picks up labels changed on GitHub. The request runs outside the lock, so it never holds up the runner list.
-pub(super) fn sync_runner_labels(id: &str) -> Result<()> {
+#[derive(Serialize)]
+pub(super) struct Status {
+    status: String,
+    busy: bool,
+    defaults: Vec<String>,
+    custom: String,
+}
+
+/// Fetch outside the lock. Do not overwrite a simultaneous label edit.
+pub(super) fn sync_runner_labels(id: &str, expected: &str) -> Result<Status> {
     let dir = parse_id(id)?;
-    let before = load(&dir)?;
-    let expected = identity(&dir, &before)?;
-    let runner_id = registration_id(&dir, &before)?;
-    let labels = custom_labels(&github::api(
-        Method::GET,
-        &format!("repos/{}/actions/runners/{runner_id}", before.repo),
-    )?)?;
+    let before = verify(&dir, expected)?;
+    let data = preflight::remote(&dir, &before)?;
+    let labels = custom_labels(&data)?;
+    let defaults = data["labels"]
+        .as_array()
+        .ok_or("Missing runner labels")?
+        .iter()
+        .filter(|label| label["type"] == "read-only")
+        .map(|label| {
+            label["name"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("Missing runner label")
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let status = Status {
+        defaults,
+        custom: labels.clone(),
+        status: data["status"]
+            .as_str()
+            .filter(|s| matches!(*s, "online" | "offline"))
+            .ok_or("Missing GitHub runner status")?
+            .into(),
+        busy: data["busy"].as_bool().ok_or("Missing GitHub job status")?,
+    };
     let slot = entry(&dir)?;
     let _guard = slot.operation.lock().map_err(err)?;
-    let mut runner = verify(&dir, &expected)?;
-    if runner.labels != before.labels || runner.labels == labels {
-        return Ok(());
+    let _lease = installation_lock(&dir)?;
+    let mut runner = verify(&dir, expected)?;
+    if runner.labels == before.labels && runner.labels != labels {
+        runner.labels = labels;
+        save(&dir, &runner)?;
     }
-    runner.labels = labels;
-    save(&dir, &runner)
+    Ok(status)
 }
 /// The labels GitHub's runner gives itself on this machine when it registers.
 pub(super) fn default_labels() -> [&'static str; 3] {

@@ -8,11 +8,20 @@ pub(super) fn start(dir: &Path, runner: &mut Runner) -> Result<()> {
     if !dir.join(".runner").is_file() {
         return Err("Runner is not registered".into());
     }
+    let expected = identity(dir, runner)?;
     if dir.join(".service").is_file() {
         if !service_running(dir) {
+            #[cfg(any(windows, target_os = "linux"))]
+            if platform::service_stopped(dir)? {
+                rotate_owned_log(dir, "runnerdeck-service.log", runner)?;
+            }
             platform::service_action(dir, "start")?;
         }
     } else if !foreground_running(dir, runner) {
+        runner.pid = None;
+        storage::stopped(dir, runner)?;
+        verify(dir, &expected)?;
+        rotate_owned_log(dir, OUTPUT, runner)?;
         let log = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -25,16 +34,53 @@ pub(super) fn start(dir: &Path, runner: &mut Runner) -> Result<()> {
             .stderr(log)
             .spawn()
             .map_err(err)?;
-        runner.pid = Some(child.id());
-        save(dir, runner)?;
-        thread::spawn(move || {
-            let mut child = child;
-            let _ = child.wait();
-        });
+        track_child(dir, runner, child, |dir, runner| {
+            verify(dir, &expected)?;
+            save(dir, runner)
+        })?;
     }
     Ok(())
 }
+fn track_child(
+    dir: &Path,
+    runner: &mut Runner,
+    mut child: std::process::Child,
+    persist: impl FnOnce(&Path, &Runner) -> Result<()>,
+) -> Result<()> {
+    let pid = child.id();
+    runner.pid = Some(pid);
+    if let Err(error) = persist(dir, runner) {
+        runner.pid = None;
+        // foreground_command gives each Unix child a private process group.
+        #[cfg(unix)]
+        let stopped = if unsafe { libc::kill(-(pid as i32), libc::SIGKILL) } == 0 {
+            Ok(())
+        } else {
+            Err(err(std::io::Error::last_os_error()))
+        };
+        #[cfg(windows)]
+        let stopped = platform::signal_stop(pid);
+        if let Err(reason) = stopped {
+            let _ = child.kill();
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Err(format!(
+                "Could not save PID {pid}: {error}. Verify the process tree stopped: {reason}"
+            ));
+        }
+        child.wait().map_err(err)?;
+        return Err(format!(
+            "Could not save PID {pid}. Stopped the runner: {error}"
+        ));
+    }
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
 pub(super) fn stop(dir: &Path, runner: &mut Runner) -> Result<()> {
+    let expected = identity(dir, runner)?;
     if service_running(dir) || (cfg!(windows) && dir.join(".service").is_file()) {
         #[cfg(windows)]
         let _ = platform::sync_windows_service_events(dir);
@@ -52,6 +98,7 @@ pub(super) fn stop(dir: &Path, runner: &mut Runner) -> Result<()> {
             return Err("Runner is still shutting down; try again shortly".into());
         }
     }
+    verify(dir, &expected)?;
     runner.pid = None;
     // What the runner logged about the job it was stopped in, before that job is let go.
     let _ = count_jobs(dir, runner);
@@ -139,5 +186,37 @@ pub(super) fn change(
             verify(dir, &format!("{}:partial", runner.generation))?;
             fs::remove_dir_all(dir).map_err(err)
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn failed_pid_persistence_and_immediate_exit_leave_no_listener() {
+    use std::os::unix::process::CommandExt;
+    let mut runner = Runner::default();
+    for (script, success) in [("sleep 20", false), ("exit 0", true)] {
+        let child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let result = track_child(Path::new("."), &mut runner, child, |_, r| {
+            assert_eq!(r.pid, Some(pid));
+            if success {
+                Ok(())
+            } else {
+                Err("simulated disk full".into())
+            }
+        });
+        assert_eq!(result.is_ok(), success);
+        assert_eq!(runner.pid, success.then_some(pid));
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid as i32, 0) } != 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(unsafe { libc::kill(pid as i32, 0) }, 0);
     }
 }

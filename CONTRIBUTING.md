@@ -32,6 +32,7 @@ npm run format:check
 npm run lint
 npm test
 npm run build
+node tests/ui.mjs
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
 cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path .github/verify-release/Cargo.toml
@@ -40,7 +41,15 @@ actionlint -shellcheck=""
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-Use `npm run format` for frontend formatting. The version check uses Python 3.11 or newer. CI runs actionlint 1.7.12. Frontend tests mock the desktop commands and GitHub responses. The default Rust suite uses fixtures and temporary directories.
+Use `npm run format` for frontend formatting. The version check uses Python 3.11 or newer. CI runs actionlint 1.7.12. Frontend tests mock the desktop commands and GitHub responses. The default Rust suite uses fixtures and temporary directories. The production UI test uses an installed Google Chrome in headless mode. Run it together with a fresh build using `npm run test:ui`. It exercises a mock desktop bridge, including workflow parsing, cleanup confirmation, updates and repeated terminal disposal. The test checks JavaScript heap size, DOM nodes and event listeners after garbage collection.
+
+Run `npm run test:ui -- --soak` for 300 terminal open and close cycles. It waits for fresh output and terminal removal each time, then samples memory and listeners periodically. For native memory measurements, include the app and its web content, GPU and networking processes. Compare identical work and include a cooldown with the window hidden. Keep resident memory and macOS footprint separate.
+
+For a two-hour browser test, run `npm run build && node benchmarks/terminal-soak.mjs 120 > terminal-soak.jsonl`. The argument sets the duration in whole minutes. One Chrome page repeatedly switches between a populated terminal and 100 history rows, streams updates and then idles. The test uses synthetic log data and a mock desktop bridge. Each line records the workload counts, cumulative renderer task CPU seconds, heap size before and after garbage collection, backing buffers, DOM nodes and listeners. Compare retained memory at the same point in each cycle. These samples exclude Rust and WebKit.
+
+For local performance checks, use `cargo test --locked --manifest-path src-tauri/Cargo.toml --bin runnerdeck benchmark_ -- --ignored --nocapture --test-threads=1`. This creates 20,000 temporary tool files and, on macOS, times scans of 4 and 20 synthetic service registrations. The fixtures never start services. Run the same profile on the same machine and report the load alongside the timings. The read-only performance test accepts comma-separated runner IDs in `RUNNERDECK_SAMPLE_IDS`. It prints local job timings with `--nocapture`.
+
+Development and installed builds normally share runner data. For isolated manual tests use a separate OS account or temporary runner and application support roots. Avoid opening an older build against newer installations. Unsupported metadata versions are skipped by current builds.
 
 Run the opt-in real runner lifecycle test against an administrator-accessible test repository after signing in with RunnerDeck. On Windows, run the test elevated for service checks. The test creates a uniquely named temporary runner, tests foreground and service operation, and removes only the installation created by the test. If it cannot confirm that a running listener is idle, cleanup stops. Check the temporary runner before removing it manually.
 

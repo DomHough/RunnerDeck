@@ -1,7 +1,8 @@
 import { Storage } from "./storage";
-import { useState } from "react";
+import { useRemoteStatus } from "./remote-status";
+import { useState, useMemo } from "react";
 import {
-  labelsOf,
+  splitLabels,
   startHint,
   stateOf,
   type Platform,
@@ -57,12 +58,21 @@ export function RunnerPage({
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState("");
   const state = stateOf(runner);
-  const labels = labelsOf(runner);
+  const remote = useRemoteStatus(runner, !!storage);
+  const custom = remote.custom ?? runner.labels;
+  const labels = useMemo(() => splitLabels(custom), [custom]);
+  const defaults = remote.defaults ?? machine;
   const workflows = useWorkflows(
     runner.registered ? runner.repo : "",
     signedIn,
   );
-  const able = canRun(workflows.items, machine, labels);
+  const able = useMemo(
+    () =>
+      remote.defaults && !workflows.error
+        ? canRun(workflows.items, defaults, labels)
+        : "",
+    [workflows.items, workflows.error, remote.defaults, defaults, labels],
+  );
   return (
     <main className="page page-runner scroll">
       {notice}
@@ -71,6 +81,14 @@ export function RunnerPage({
           <h1 className="runner-title wrap">{runner.name}</h1>
           <div className="row" style={{ gap: "4px 16px" }}>
             <Status state={state} job={runner.current_job} />
+            {signedIn && runner.registered && (
+              <span className="small soft" title={remote.error}>
+                {remote.label}{" "}
+                <Button small variant="quiet" onClick={remote.refresh}>
+                  Refresh status
+                </Button>
+              </span>
+            )}
             <span className="runner-path">
               <span className="code soft wrap">{runner.path}</span>
               <CopyButton small iconOnly="Copy path" text={runner.path} />
@@ -87,7 +105,10 @@ export function RunnerPage({
             <Storage
               key={runner.identity}
               runner={runner}
-              blocked={busy || !signedIn || !!runner.current_job}
+              blocked={busy || !remote.safe || !!runner.current_job}
+              status={
+                signedIn ? remote.label : "Sign in to verify GitHub status"
+              }
               onClose={() => setStorage("")}
             />
           )}
@@ -158,7 +179,7 @@ export function RunnerPage({
           <section>
             <h2 className="label">Labels</h2>
             <LabelChips
-              machine={machine}
+              machine={defaults}
               labels={labels}
               disabled={busy}
               onRemove={signedIn ? onRemoveLabel : onSignIn}
@@ -176,11 +197,12 @@ export function RunnerPage({
               )}
             </LabelChips>
             {able && <p className="small soft">{able}</p>}
-            {adding && (
+            {adding && signedIn && (
               <LabelPicker
                 repo={runner.repo}
                 workflows={workflows}
-                machine={machine}
+                verified={!!remote.defaults}
+                machine={defaults}
                 labels={labels}
                 others={others}
                 disabled={busy}

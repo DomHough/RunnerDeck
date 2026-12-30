@@ -87,7 +87,7 @@ pub fn sync_windows_service_events(dir: &Path) -> Result<()> {
         $cursor=0
         $parts=$env:RUNNERDECK_CURSOR -split ':'
         if($parts.Count -eq 2 -and $parts[0] -eq $identity) {$cursor=[long]$parts[1]}
-        $events=@(Get-WinEvent -FilterHashtable @{LogName='Application';ProviderName='ActionsRunnerService';StartTime=$start} -ErrorAction SilentlyContinue | Where-Object {$_.ProcessId -eq $servicePid -and $_.RecordId -gt $cursor} | Sort-Object RecordId | Select-Object -Property RecordId,Message)
+        $events=@(Get-WinEvent -MaxEvents 256 -FilterHashtable @{LogName='Application';ProviderName='ActionsRunnerService';StartTime=$start} -ErrorAction SilentlyContinue | Where-Object {$_.ProcessId -eq $servicePid -and $_.RecordId -gt $cursor} | Sort-Object RecordId | Select-Object -Property RecordId,Message)
         [pscustomobject]@{identity=$identity;events=$events}|ConvertTo-Json -Depth 4 -Compress
     "#;
     let output = checked(

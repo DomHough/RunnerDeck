@@ -20,6 +20,13 @@ fn warning(history: Option<&jobs::History>, busy: Option<bool>) -> Option<Warnin
     })
 }
 
+// An acknowledgment applies only to the same warning. A positive busy
+// response is never an override, even when a client resubmits the warning.
+fn requires_prompt(risk: &Option<Warning>, accepted: &Option<Warning>) -> bool {
+    risk.as_ref()
+        .is_some_and(|warning| warning.busy == Some(true) || risk != accepted)
+}
+
 pub(crate) fn remote(dir: &Path, runner: &Runner) -> Result<Value> {
     let id = registration_id(dir, runner)?;
     let data = github::api(
@@ -43,18 +50,21 @@ pub(crate) fn execute(
     let running = service_running(&dir) || foreground_running(&dir, &runner);
     // Windows needs both the labels and the job state from the same live registration.
     let conversion = cfg!(windows) && matches!(action, Action::Service | Action::Foreground);
+    let needs_status = action != Action::Start && (running || dir.join(".runner").is_file());
     let data = if conversion {
         Some(remote(&dir, &runner)?)
-    } else if action != Action::Start && running {
+    } else if needs_status {
         remote(&dir, &runner).ok()
     } else {
         None
     };
-    if action != Action::Start && running {
+    if needs_status {
         let busy = data.as_ref().and_then(|info| info["busy"].as_bool());
-        count_jobs(&dir, &mut runner)?;
-        let risk = warning(runner.history.as_ref(), busy);
-        if risk.is_some() && risk != accepted {
+        if running {
+            count_jobs(&dir, &mut runner)?;
+        }
+        let risk = warning(runner.history.as_ref().filter(|_| running), busy);
+        if requires_prompt(&risk, &accepted) {
             return Ok(risk);
         }
     }
@@ -74,7 +84,12 @@ mod tests {
     fn only_verified_idle_work_can_stop_without_a_prompt() {
         assert_eq!(warning(None, Some(false)), None);
         assert!(warning(None, None).is_some());
-        assert!(warning(None, Some(true)).is_some());
+        let busy = warning(None, Some(true));
+        assert!(requires_prompt(&busy, &busy));
+        let unknown = warning(None, None);
+        assert!(!requires_prompt(&unknown, &unknown));
+        assert!(requires_prompt(&unknown, &busy));
+        assert!(!requires_prompt(&None, &busy));
         let mut history = jobs::History {
             current: Some("build".into()),
             started: Some("first".into()),

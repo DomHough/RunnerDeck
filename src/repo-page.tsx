@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { useHistoryLinks } from "./activity";
 import {
   invoke,
@@ -14,7 +15,7 @@ import {
   HeldRows,
   QueueRow,
   sortQueue,
-  useNow,
+  QueueClock,
   type QueueContext,
   type QueueState,
 } from "./queue";
@@ -50,8 +51,14 @@ function flowsOf(
   runners: Runner[],
   machine: string[],
 ): Flow[] {
-  return [...new Set(items.map((item) => item.file))].map((file) => {
-    const sets = items.filter((item) => item.file === file);
+  const grouped = new Map<string, Requirement[]>();
+  for (const item of items) {
+    const sets = grouped.get(item.file) ?? [];
+    sets.push(item);
+    grouped.set(item.file, sets);
+  }
+  const candidates = runners.map((r) => ({ r, labels: labelsOf(r) }));
+  return [...grouped].map(([file, sets]) => {
     const able = new Set<string>();
     let problem = "";
     let unsure = false;
@@ -60,8 +67,8 @@ function flowsOf(
         unsure = true;
         continue;
       }
-      const tries = runners
-        .map((r) => ({ r, need: check(item, machine, labelsOf(r)) }))
+      const tries = candidates
+        .map(({ r, labels }) => ({ r, need: check(item, machine, labels) }))
         .sort((a, b) => a.need.missing.length - b.need.missing.length);
       const can = tries.filter(({ need }) => need.ok);
       can.forEach(({ r }) => able.add(r.name));
@@ -101,9 +108,11 @@ export function RepoPage({
   onShow: (runner: Runner) => void;
   onError: (error: string) => void;
 }) {
-  const now = useNow();
-  const all = context.runners.filter((r) => sameLabel(r.repo, repo));
-  const ready = all.filter((r) => r.registered);
+  const all = useMemo(
+    () => context.runners.filter((r) => sameLabel(r.repo, repo)),
+    [context.runners, repo],
+  );
+  const ready = useMemo(() => all.filter((r) => r.registered), [all]);
   useHistoryLinks(ready, signedIn);
   const workflows = useWorkflows(repo, signedIn);
   const recent = all
@@ -123,7 +132,10 @@ export function RepoPage({
   const unchecked =
     queue.error ||
     queue.queue?.failed.find(([other]) => sameLabel(other, repo))?.[1];
-  const named = flowsOf(workflows.items ?? [], ready, context.machine);
+  const named = useMemo(
+    () => flowsOf(workflows.items ?? [], ready, context.machine),
+    [workflows.items, ready, context.machine],
+  );
   // GitHub names a job's workflow. Ones that aren't among the files ran from another branch, or are gone.
   const fullName = (flow: Flow) =>
     flow.name === flow.file ? `.github/workflows/${flow.file}` : flow.name;
@@ -213,23 +225,23 @@ export function RepoPage({
             </span>
           </div>
           {stuck.length + waiting.length + held.length > 0 && (
-            <ul>
-              {[...stuck, ...waiting].map((entry) => (
-                <QueueRow
-                  key={entry.job.link.url}
-                  entry={entry}
-                  busy={context.busy}
-                  now={now}
+            <QueueClock>
+              <ul>
+                {[...stuck, ...waiting].map((entry) => (
+                  <QueueRow
+                    key={entry.job.link.url}
+                    entry={entry}
+                    busy={context.busy}
+                    onOpen={(url) => open("open_job", { url })}
+                  />
+                ))}
+                <HeldRows
+                  held={held}
+                  runners={context.runners}
                   onOpen={(url) => open("open_job", { url })}
                 />
-              ))}
-              <HeldRows
-                held={held}
-                runners={context.runners}
-                now={now}
-                onOpen={(url) => open("open_job", { url })}
-              />
-            </ul>
+              </ul>
+            </QueueClock>
           )}
         </section>
         {all.length > 0 && (

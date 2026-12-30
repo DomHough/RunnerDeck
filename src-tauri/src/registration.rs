@@ -11,7 +11,9 @@ fn token(repo: &str, kind: &str) -> Result<String> {
         .ok_or("GitHub did not return a runner registration token".into())
 }
 pub(super) fn configure_runner(dir: &Path, runner: &Runner, service: bool) -> Result<()> {
+    let expected = identity(dir, runner)?;
     let registration = token(&runner.repo, "registration")?;
+    verify(dir, &expected)?;
     let repo_url = format!("https://github.com/{}", runner.repo);
     let mut args = vec![
         "--unattended",
@@ -34,7 +36,9 @@ pub(super) fn configure_runner(dir: &Path, runner: &Runner, service: bool) -> Re
     Ok(())
 }
 pub(super) fn unregister_runner(dir: &Path, runner: &Runner) -> Result<()> {
+    let expected = identity(dir, runner)?;
     let removal = token(&runner.repo, "remove")?;
+    verify(dir, &expected)?;
     script(
         dir,
         "config.sh",
@@ -220,22 +224,27 @@ pub(super) fn register(input: Registration, owner: String) -> Result<RunnerView>
     fs::create_dir_all(dir.parent().unwrap()).map_err(err)?;
     let slot = entry(&dir)?;
     let _guard = slot.operation.lock().map_err(err)?;
+    let _lease = installation_lock(&dir)?;
     let _setting_up = SettingUp::begin(&dir)?;
     fs::create_dir(&dir).map_err(err)?;
     platform::restrict(&dir, 0o700)?;
     let mut runner = Runner {
+        schema_version: 1,
         generation: owner,
         repo,
         name,
         labels: input.labels.trim().to_owned(),
         pid: None,
         counts: BTreeMap::new(),
-        history: None,
+        ..Runner::default()
     };
+    let expected = format!("{}:partial", runner.generation);
     let result = (|| {
-        let archive = fetch_archive(&url, &checksum, &downloads_dir()?)?;
-        extract_archive(&archive, &dir)?;
         save(&dir, &runner)?;
+        let archive = fetch_archive(&url, &checksum, &downloads_dir()?)?;
+        verify(&dir, &expected)?;
+        extract_archive(&archive, &dir)?;
+        verify(&dir, &expected)?;
         configure_runner(&dir, &runner, input.service)?;
         if input.service {
             if !cfg!(windows) {
@@ -245,7 +254,7 @@ pub(super) fn register(input: Registration, owner: String) -> Result<RunnerView>
         }
         view(&dir, runner.clone())
     })();
-    if result.is_err() && !dir.join(".runner").exists() {
+    if result.is_err() && verify(&dir, &expected).is_ok() {
         let _ = fs::remove_dir_all(&dir);
     }
     if !input.more_copies {

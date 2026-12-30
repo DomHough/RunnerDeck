@@ -33,6 +33,7 @@ pub(super) fn runner_job_impl(id: &str, running: bool) -> Result<Option<activity
         // If something else holds the lock, the next look finds the job again.
         let slot = entry(&dir)?;
         if let Ok(_guard) = slot.operation.try_lock() {
+            let _lease = installation_lock(&dir)?;
             let mut runner = verify(&dir, &expected)?;
             if let Some(history) = &mut runner.history {
                 history.set_link(key, job.link());
@@ -54,6 +55,7 @@ pub(super) fn link_history_impl(id: &str) -> Result<()> {
     let found = activity::finished(&runner.repo, &runner.name)?;
     let slot = entry(&dir)?;
     let _guard = slot.operation.lock().map_err(err)?;
+    let _lease = installation_lock(&dir)?;
     let mut runner = verify(&dir, &expected)?;
     let Some(history) = &mut runner.history else {
         return Ok(());

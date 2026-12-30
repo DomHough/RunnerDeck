@@ -1,17 +1,16 @@
+import { useVisible } from "./visibility";
+import { requestScan, type Report } from "./workflow-scan";
+import { WorkflowDetails } from "./workflow-details";
+import { match } from "./workflow-match";
 import { useSession } from "./session";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useMemo, useCallback } from "react";
 import { Button, Chip, Icon, TextField } from "./ui";
-import {
-  invoke,
-  message,
-  sameLabel,
-  splitLabels,
-  type Requirement,
-} from "./api";
+import { message, sameLabel, splitLabels, type Requirement } from "./api";
 
 /** What a repository's workflows ask for. Undefined while it isn't available. */
 export type Workflows = {
   items?: Requirement[];
+  report?: Report;
   loading: boolean;
   error: string;
   retry: () => void;
@@ -19,7 +18,9 @@ export type Workflows = {
 const FRESH = 60_000;
 
 export function useWorkflows(repo: string, signedIn: boolean): Workflows {
-  const { workflows: cache } = useSession();
+  const session = useSession();
+  const visible = useVisible();
+  const { workflows: cache } = session;
   const [attempt, retry] = useState(0);
   const [result, setResult] = useState<{
     repo: string;
@@ -28,16 +29,13 @@ export function useWorkflows(repo: string, signedIn: boolean): Workflows {
   }>();
   const wanted = signedIn ? repo : "";
   useEffect(() => {
-    if (!wanted) return;
+    if (!visible || !wanted) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     async function fetchWorkflows() {
       try {
-        const items = await invoke<Requirement[]>("workflow_requirements", {
-          repo: wanted,
-        });
+        await requestScan(session, wanted);
         if (!live) return;
-        cache.set(wanted, { at: Date.now(), items });
         setResult({ repo: wanted, owner: cache, error: "" });
       } catch (e) {
         if (live) setResult({ repo: wanted, owner: cache, error: message(e) });
@@ -51,15 +49,19 @@ export function useWorkflows(repo: string, signedIn: boolean): Workflows {
       live = false;
       clearTimeout(timer);
     };
-  }, [wanted, attempt, cache]);
-  const items = cache.get(wanted)?.items;
+  }, [wanted, attempt, cache, session, visible]);
+  const report = cache.get(wanted);
+  const items = report?.items;
   const error =
     result?.owner === cache && result.repo === wanted ? result.error : "";
   return {
     items,
+    report,
     loading: !!wanted && !items && !error,
     error:
-      error && items ? "Showing previously loaded workflows. " + error : error,
+      error && items
+        ? "Showing previously loaded workflows. " + error
+        : error || report?.warnings.join(" ") || "",
     retry: () => {
       cache.delete(wanted);
       setResult(undefined);
@@ -103,15 +105,19 @@ export function canRun(
   labels: string[],
 ) {
   if (!items || !machine.length) return "";
-  const files = [...new Set(items.map((item) => item.file))].filter((file) =>
-    items.every((item) => item.file !== file || item.known),
-  );
+  const matched = new Map<string, boolean | null>();
+  for (const item of items) {
+    const previous = matched.get(item.file);
+    matched.set(
+      item.file,
+      !item.known || previous === null
+        ? null
+        : previous !== false && check(item, machine, labels).ok,
+    );
+  }
+  const files = [...matched.values()].filter((v) => v !== null);
   if (!files.length) return "";
-  const able = files.filter((file) =>
-    items.every(
-      (item) => item.file !== file || check(item, machine, labels).ok,
-    ),
-  ).length;
+  const able = files.filter(Boolean).length;
   return `Can run ${able} of ${files.length} ${files.length === 1 ? "workflow" : "workflows"} that use${files.length === 1 ? "s" : ""} self-hosted runners.`;
 }
 
@@ -122,7 +128,12 @@ export const withLabels = (have: string[], machine: string[], text: string) =>
       has(machine, label) || has(all, label) ? all : [...all, label],
     have,
   );
-const VALID = /^[A-Za-z0-9 ,_.-]*$/;
+export function validLabels(text: string) {
+  return (
+    /^[A-Za-z0-9 ,_.-]*$/.test(text) &&
+    splitLabels(text).every((label) => label.length <= 256)
+  );
+}
 
 export function LabelChips({
   machine,
@@ -152,7 +163,7 @@ export function LabelChips({
   );
 }
 
-function Need({
+const Need = React.memo(function Need({
   item,
   many,
   machine,
@@ -168,6 +179,11 @@ function Need({
   onAdd: (label: string) => void;
 }) {
   const need = check(item, machine, labels);
+  const allowed = match(
+    { file: item.file, name: item.name, line: 1, labels: item.labels },
+    [...machine, ...labels],
+  ).missing;
+
   const kind = need.wrong.length ? machineWords(need.wrong) : "";
   const state = !item.known
     ? "Can’t tell from the file"
@@ -202,19 +218,25 @@ function Need({
               {label}
             </span>
           ))}
-          {need.missing.map((label) => (
-            <button
-              key={label}
-              type="button"
-              className="label-pick"
-              aria-label={`Add label ${label}`}
-              disabled={disabled}
-              onClick={() => onAdd(label)}
-            >
-              <Icon name="plus" size={14} />
-              <span>{label}</span>
-            </button>
-          ))}
+          {need.missing.map((label) =>
+            !allowed.includes(label) ? (
+              <span className="need code-small" key={label}>
+                {label}
+              </span>
+            ) : (
+              <button
+                key={label}
+                type="button"
+                className="label-pick"
+                aria-label={`Add label ${label}`}
+                disabled={disabled}
+                onClick={() => onAdd(label)}
+              >
+                <Icon name="plus" size={14} />
+                <span>{label}</span>
+              </button>
+            ),
+          )}
           {need.wrong.map((label) => (
             <span key={label} className="need need-wrong code-small">
               {label}
@@ -228,12 +250,13 @@ function Need({
       )}
     </li>
   );
-}
+});
 
 /** Type a label, take one a workflow needs, or reuse one from another runner. */
 export function LabelPicker({
   repo,
   workflows,
+  verified = true,
   machine,
   labels,
   others,
@@ -246,6 +269,7 @@ export function LabelPicker({
 }: {
   repo: string;
   workflows: Workflows;
+  verified?: boolean;
   machine: string[];
   labels: string[];
   /** Labels on the user's other runners. */
@@ -257,8 +281,27 @@ export function LabelPicker({
   onRemove: (label: string) => void;
   onDone?: () => void;
 }) {
-  const { items, loading, error, retry } = workflows;
-  const bad = !VALID.test(draft);
+  const { items, loading, error, retry, report } = workflows;
+  const [proposal, setProposal] = useState<{ label: string; report: Report }>();
+  const [trusted, setTrusted] = useState(false);
+  const propose = useCallback(
+    (label: string) => {
+      if (report) {
+        setTrusted(false);
+        setProposal({ label, report });
+      }
+    },
+    [report],
+  );
+  const pending =
+    verified &&
+    proposal &&
+    proposal.report === report &&
+    !error &&
+    !has(labels, proposal.label)
+      ? proposal.label
+      : "";
+  const bad = !validLabels(draft);
   const add = () => {
     if (!disabled && !bad && draft.trim()) onAdd(draft);
   };
@@ -266,8 +309,12 @@ export function LabelPicker({
     (label) =>
       !has(machine, label) && !items?.some((item) => has(item.labels, label)),
   );
-  const count = (file: string) =>
-    items?.filter((item) => item.file === file).length ?? 0;
+  const counts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of items ?? [])
+      map.set(item.file, (map.get(item.file) ?? 0) + 1);
+    return map;
+  }, [items]);
   return (
     <div className="label-picker">
       <div className="label-add">
@@ -280,11 +327,23 @@ export function LabelPicker({
           disabled={disabled}
           error={
             bad
-              ? "Use letters, numbers, spaces, dots, dashes or underscores."
+              ? "Use up to 256 letters, numbers, spaces, dots, dashes or underscores per label."
               : undefined
           }
           onChange={onDraft}
           onKeyDown={(e) => {
+            const last = labels.at(-1);
+            if (
+              e.key === "Backspace" &&
+              !draft &&
+              !onDone &&
+              last &&
+              !disabled
+            ) {
+              e.preventDefault();
+              onRemove(last);
+              return;
+            }
             if (e.key !== "Enter") return;
             e.preventDefault();
             add();
@@ -314,7 +373,56 @@ export function LabelPicker({
           </Button>
         </div>
       )}
-      {items?.length === 0 && (
+      {report && !error && (
+        <Button small variant="quiet" onClick={retry}>
+          Refresh workflows
+        </Button>
+      )}
+      {report && !verified && (
+        <p className="small soft">
+          Showing saved labels until GitHub confirms the current registration.
+          Suggestions are paused.
+        </p>
+      )}
+      {report && (
+        <WorkflowDetails
+          key={repo}
+          report={report}
+          repo={repo}
+          machine={machine}
+          labels={labels}
+        />
+      )}
+      {pending && (
+        <div className="stack gap-2">
+          <strong>Review label · {pending}</strong>
+          <span>
+            Adding this label can route jobs from {repo} to this machine. Review
+            the workflow sources and permissions first.
+          </span>
+          <label>
+            <input
+              type="checkbox"
+              checked={trusted}
+              onChange={(e) => setTrusted(e.target.checked)}
+            />{" "}
+            I trust these workflows and this machine supports the label.
+          </label>
+          <div className="row gap-2">
+            <Button
+              onClick={() => {
+                onAdd(pending);
+                setProposal(undefined);
+              }}
+              disabled={!trusted || disabled}
+            >
+              Confirm label
+            </Button>
+            <Button onClick={() => setProposal(undefined)}>Cancel</Button>
+          </div>
+        </div>
+      )}
+      {!error && items?.length === 0 && (
         <p className="small soft">
           No workflow in {repo} uses self-hosted runners yet.
         </p>
@@ -327,11 +435,11 @@ export function LabelPicker({
               <Need
                 key={`${item.file}${i}`}
                 item={item}
-                many={count(item.file) > 1}
+                many={(counts.get(item.file) ?? 0) > 1}
                 machine={machine}
                 labels={labels}
-                disabled={disabled}
-                onAdd={onAdd}
+                disabled={disabled || !!error || !verified}
+                onAdd={propose}
               />
             ))}
           </ul>
