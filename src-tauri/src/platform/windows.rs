@@ -1,5 +1,23 @@
 use super::*;
 
+/// NTFS can reuse a creation timestamp when a log rotates. Identify the
+/// actual open file so a replacement starts with a fresh terminal cursor.
+pub fn log_file_key(file: &fs::File) -> Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: The borrowed file stays open and info is writable for the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(err(std::io::Error::last_os_error()));
+    }
+    Ok(format!(
+        "{:x}:{:08x}{:08x}",
+        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+    ))
+}
+
 pub fn service_running(dir: &Path) -> bool {
     let Some(label) = service_label(dir) else {
         return false;

@@ -241,6 +241,9 @@ fn read_chunks(
             continue;
         };
         let meta = file.metadata().map_err(err)?;
+        #[cfg(windows)]
+        let key = platform::log_file_key(&file)?;
+        #[cfg(unix)]
         let key = format!("{:x}", platform::file_identity(&meta));
         let offset = offsets
             .get(&source)

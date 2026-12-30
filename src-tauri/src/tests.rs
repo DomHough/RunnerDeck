@@ -281,6 +281,17 @@ fn terminal_rotation_truncation_and_split_unicode() {
     let first = next(None);
     fs::rename(&path, dir.join("old")).unwrap();
     fs::write(&path, "b".repeat(65)).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTimesExt;
+        let created = fs::metadata(dir.join("old")).unwrap().created().unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_created(created))
+            .unwrap();
+    }
     let second = next(Some(first.cursor));
     assert_eq!(second.data, "b".repeat(65));
     fs::write(&path, [b'-', 0xe2, 0x82]).unwrap();
