@@ -16,7 +16,9 @@ mod registration;
 mod storage;
 mod store;
 use identity::{generation, identity, verify};
+mod performance;
 mod platform;
+mod sources;
 mod updates;
 mod workflows;
 use reqwest::Method;
@@ -61,6 +63,10 @@ struct LogCount {
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 struct Runner {
     #[serde(default)]
+    schema_version: u32,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+    #[serde(default)]
     generation: String,
     repo: String,
     name: String,
@@ -73,7 +79,7 @@ struct Runner {
     #[serde(default)]
     history: Option<jobs::History>,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Hash)]
 struct RunnerView {
     identity: String,
     id: String,
@@ -100,14 +106,20 @@ struct Registration {
     #[serde(default)]
     more_copies: bool,
 }
+#[derive(Deserialize, Serialize, Clone)]
+struct LogCursor {
+    file: String,
+    offset: u64,
+}
 #[derive(Serialize)]
 struct LogChunk {
     source: String,
-    offset: u64,
+    cursor: LogCursor,
     data: String,
 }
-#[derive(Serialize)]
+#[derive(Serialize, Hash)]
 struct Snapshot {
+    revision: String,
     issues: Vec<String>,
     root: String,
     runners: Vec<RunnerView>,
@@ -239,12 +251,21 @@ async fn background<T: Send + 'static>(
 fn with_runner<T>(id: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
     let slot = entry(&parse_id(id)?)?;
     let _guard = slot.operation.lock().map_err(err)?;
+    let _lease = installation_lock(&parse_id(id)?)?;
     work()
 }
 
 #[tauri::command]
-async fn snapshot() -> Result<Snapshot> {
-    background(discover).await
+async fn snapshot(known: Option<String>) -> Result<Option<Snapshot>> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    background(move || {
+        let mut snapshot = discover()?;
+        let mut hash = DefaultHasher::new();
+        snapshot.hash(&mut hash);
+        snapshot.revision = format!("{:x}", hash.finish());
+        Ok((known.as_ref() != Some(&snapshot.revision)).then_some(snapshot))
+    })
+    .await
 }
 #[tauri::command]
 async fn register_runner(input: Registration, owner: String) -> Result<RunnerView> {
@@ -268,14 +289,8 @@ async fn remove_runner_label(id: String, identity: String, label: String) -> Res
     background(move || with_runner(&id, || remove_runner_label_impl(&id, &identity, &label))).await
 }
 #[tauri::command]
-async fn sync_labels(id: String) -> Result<()> {
-    tauri::async_runtime::spawn_blocking(move || sync_runner_labels(&id))
-        .await
-        .map_err(err)?
-}
-#[tauri::command]
-async fn workflow_requirements(repo: String) -> Result<Vec<workflows::Requirement>> {
-    tauri::async_runtime::spawn_blocking(move || workflows::requirements(&repo))
+async fn sync_labels(id: String, expected: String) -> Result<labels::Status> {
+    tauri::async_runtime::spawn_blocking(move || sync_runner_labels(&id, &expected))
         .await
         .map_err(err)?
 }
@@ -342,8 +357,32 @@ async fn runner_action(
         .await
 }
 #[tauri::command]
-async fn logs(id: String, offsets: BTreeMap<String, u64>) -> Result<Vec<LogChunk>> {
-    background(move || with_runner(&id, || read_logs(&id, offsets))).await
+async fn logs(
+    id: String,
+    identity: String,
+    offsets: BTreeMap<String, LogCursor>,
+    archive: Option<usize>,
+) -> Result<Vec<LogChunk>> {
+    background(move || {
+        let dir = parse_id(&id)?;
+        verify(&dir, &identity)?;
+        read_logs(&id, offsets, archive)
+    })
+    .await
+}
+#[tauri::command]
+async fn import_service_events(id: String, identity: String) -> Result<()> {
+    background(move || {
+        with_runner(&id, || {
+            let dir = parse_id(&id)?;
+            verify(&dir, &identity)?;
+            #[cfg(windows)]
+            return platform::sync_windows_service_events(&dir);
+            #[cfg(not(windows))]
+            Err("Only Windows services have an event log".into())
+        })
+    })
+    .await
 }
 #[tauri::command]
 async fn auth_status() -> std::result::Result<String, github::LoginError> {
@@ -428,6 +467,12 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             snapshot,
+            performance::performance_snapshot,
+            performance::performance_history,
+            sources::workflow_sources,
+            sources::recent_jobs,
+            sources::open_run,
+            sources::open_workflow,
             storage::completion::completion_hook,
             storage::runner_storage,
             storage::storage_policy,
@@ -438,7 +483,6 @@ fn main() {
             add_runner_labels,
             remove_runner_label,
             sync_labels,
-            workflow_requirements,
             machine_labels,
             runner_job,
             job_queue,
@@ -448,6 +492,7 @@ fn main() {
             open_repo,
             runner_action,
             logs,
+            import_service_events,
             auth_status,
             get_settings,
             set_settings,

@@ -20,7 +20,6 @@ function Glyph({ state }: { state: RunnerState }) {
         <>
           <circle cx={7} cy={7} r={2.5} fill="currentColor" />
           <circle
-            className="rd-orbit"
             cx={7}
             cy={7}
             r={5.75}

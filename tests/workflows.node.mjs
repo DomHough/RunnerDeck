@@ -1,0 +1,131 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { match, groupRequirements } from "../src/workflow-match.ts";
+import { analyze } from "../src/workflowAnalysis.ts";
+
+const linux = ["self-hosted", "Linux", "X64"];
+const parse = (text) => analyze({ "ci.yml": "jobs:\n" + text });
+test("RunnerDeck CI and releases only target hosted images", () => {
+  const result = analyze(
+    Object.fromEntries(
+      ["ci.yml", "release.yml"].map((file) => [
+        file,
+        readFileSync(".github/workflows/" + file, "utf8"),
+      ]),
+    ),
+  );
+  assert.deepEqual(result.warnings, []);
+  assert.equal(result.count, 2);
+  assert.equal(result.jobs.length, 12);
+  for (const job of result.jobs) {
+    assert.ok(job.line > 1);
+    if (job.name === "validate") {
+      assert.equal(job.reason, "Reusable workflow");
+      continue;
+    }
+    assert.deepEqual(match(job, linux), {
+      status: "GitHub-hosted",
+      missing: [],
+    });
+  }
+});
+test("literal axes, include overrides, exclusions and distinct platform variants", () => {
+  const { jobs } = parse(`  build:
+    strategy:
+      matrix:
+        os: [Linux, Windows]
+        tool: [docker, cuda]
+        exclude:
+          - {os: Windows, tool: cuda}
+        include:
+          - {os: Linux, extra: build}
+          - {os: Windows, extra: test}
+    runs-on: [self-hosted, "${"${{ matrix.os }}"}", "${"${{ matrix.tool }}"}", "${"${{ matrix.extra }}"}"]`);
+  assert.equal(jobs.length, 3);
+  assert.deepEqual(
+    jobs.map((job) => match(job, linux).missing),
+    [["docker", "build"], ["cuda", "build"], []],
+  );
+  assert.equal(
+    match(jobs[0], [...linux, "Docker", "BUILD"]).status,
+    "Labels match",
+  );
+  assert.equal(match(jobs[0]).missing.length, 0);
+});
+test("groups, unknown selectors, unsupported labels and reusable calls give no additions", () => {
+  const { jobs } = parse(`  a:
+    runs-on: {group: production, labels: [self-hosted, deploy]}
+  b:
+    runs-on: custom-only
+  c:
+    runs-on: [self-hosted, "not,valid"]
+  d:
+    uses: ./.github/workflows/other.yml
+  e:
+    runs-on: [self-hosted, "${"${{ inputs.target }}"}"]
+  f:
+    runs-on: [self-hosted, ARM64, gpu]
+  g:
+    runs-on: [self-hosted, ubuntu-latest]`);
+  assert.equal(jobs.length, 7);
+  for (const job of jobs) assert.deepEqual(match(job, linux).missing, []);
+  assert.equal(jobs[0].group, "production");
+  assert.equal(match(jobs[1], ["custom-only"]).status, "Labels match");
+});
+test("mixed include-only matrix and partial scans", () => {
+  const result = analyze({
+    "bad.yml": "jobs: [",
+    "ok.yaml": `jobs:
+  test:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+          - runner: self-hosted
+    runs-on: "${"${{ matrix.runner }}"}"`,
+  });
+  assert.equal(result.warnings.length, 1);
+  assert.deepEqual(
+    result.jobs.map((job) => match(job, linux).status),
+    ["GitHub-hosted", "Labels match"],
+  );
+});
+test("limit expansion before materializing large products", () => {
+  const axis = JSON.stringify(Array.from({ length: 20 }, (_, i) => i));
+  const { jobs } = parse(
+    "  a:\n    strategy:\n      matrix:\n        a: " +
+      axis +
+      "\n        b: " +
+      axis +
+      "\n    runs-on: [self-hosted, gpu]",
+  );
+  assert.equal(jobs.length, 1);
+  assert.match(jobs[0].reason, /Unresolved/);
+});
+test("workflow summaries preserve names and group equivalent selectors", () => {
+  const report = analyze({
+    "ci.yml":
+      "name: Build\njobs:\n  a: { runs-on: [self-hosted, X64] }\n  b: { runs-on: [x64, self-hosted] }\n  c: { runs-on: ubuntu-slim }\n  d: { uses: x }\n  e: { runs-on: { group: private } }\n",
+  });
+  assert.deepEqual(groupRequirements(report), [
+    {
+      file: "ci.yml",
+      name: "Build",
+      labels: ["self-hosted", "X64"],
+      jobs: ["a", "b"],
+      known: true,
+    },
+    { file: "ci.yml", name: "Build", labels: [], jobs: ["e"], known: false },
+  ]);
+});
+test("array-valued matrix targets and nested selectors retain their pairs", () => {
+  const report = parse(
+    "  a:\n    strategy:\n      matrix:\n        os: [ubuntu-latest, [self-hosted, Linux]]\n        include: [{os: mac-mini}]\n    runs-on: \x24{{ matrix.os }}\n  b:\n    strategy: {matrix: {target: [{runner: arm-box}]}}\n    runs-on: \x24{{ matrix.target.runner }}",
+  );
+  assert.deepEqual(
+    groupRequirements(report).map((r) => r.labels),
+    [["self-hosted", "Linux"], ["mac-mini"], ["arm-box"]],
+  );
+  assert.equal(groupRequirements(report)[0].name, ".github/workflows/ci.yml");
+});

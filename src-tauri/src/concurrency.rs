@@ -66,7 +66,12 @@ pub fn may_need_own_runner(repo: &str, run: &Run, requests: &AtomicUsize) -> boo
         return needed;
     }
     if let Ok(mut known) = KNOWN.lock() {
-        known.get_or_insert_default().insert(key, needed);
+        // Repositories can produce new commit keys for the lifetime of the app.
+        let entries = known.get_or_insert_default();
+        if entries.len() >= 1024 {
+            entries.clear();
+        }
+        entries.insert(key, needed);
     }
     needed
 }

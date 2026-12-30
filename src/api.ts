@@ -51,7 +51,12 @@ export type Runner = {
   recent: Finished[];
   registered: boolean;
 };
-export type Snapshot = { issues: string[]; root: string; runners: Runner[] };
+export type Snapshot = {
+  revision?: string;
+  issues: string[];
+  root: string;
+  runners: Runner[];
+};
 export type Registration = {
   repo: string;
   name: string;
@@ -109,7 +114,8 @@ export type JobQueue = {
   failed: [repo: string, error: string][];
   requests: number;
 };
-export type LogChunk = { source: string; offset: number; data: string };
+export type LogCursor = { file: string; offset: number };
+export type LogChunk = { source: string; cursor: LogCursor; data: string };
 /** One set of labels a workflow file asks for. `known` is false when it is only decided at run time. */
 export type Requirement = {
   file: string;

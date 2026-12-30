@@ -1,11 +1,12 @@
 import { createContext, useContext } from "react";
-import type { Requirement } from "./api";
+import type { Report } from "./workflow-scan";
 
 export function createSession(login: string) {
   return {
     login,
     history: new Map<string, string>(),
-    workflows: new Map<string, { at: number; items: Requirement[] }>(),
+    workflows: new Map<string, Report>(),
+    scans: new Map<string, Promise<Report>>(),
   };
 }
 export type AccountSession = ReturnType<typeof createSession>;

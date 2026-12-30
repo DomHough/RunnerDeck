@@ -30,39 +30,122 @@ pub(super) fn read_json<T: serde::de::DeserializeOwned>(p: &Path) -> Result<T> {
 }
 pub(super) fn write_json<T: Serialize>(p: &Path, value: &T) -> Result<()> {
     fs::create_dir_all(p.parent().ok_or("Invalid data path")?).map_err(err)?;
-    let temporary = p.with_extension("tmp");
+    let temporary = p.with_extension(format!("{}.tmp", generation()));
     let mut file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .write(true)
         .open(&temporary)
         .map_err(err)?;
-    platform::restrict(&temporary, 0o600)?;
-    file.write_all(&serde_json::to_vec_pretty(value).map_err(err)?)
+    let result = (|| {
+        platform::restrict(&temporary, 0o600)?;
+        // Serde emits many small tokens for a runner's history. Batch them,
+        // and surface any buffered write failure before syncing or replacing.
+        {
+            let mut writer = std::io::BufWriter::new(&mut file);
+            serde_json::to_writer(&mut writer, value).map_err(err)?;
+            writer.flush().map_err(err)?;
+        }
+        file.sync_all().map_err(err)?;
+        drop(file);
+        fs::rename(&temporary, p).map_err(err)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+pub(super) struct FileLease(fs::File);
+
+impl Drop for FileLease {
+    fn drop(&mut self) {
+        // A concurrent process launch can temporarily inherit the descriptor
+        // on Unix. Closing our copy alone would leave the lock held until exec.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn try_file_lease(path: &Path) -> Result<Option<FileLease>> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
         .map_err(err)?;
-    file.sync_all().map_err(err)?;
-    fs::rename(temporary, p).map_err(err)
+    match file.try_lock() {
+        Ok(()) => Ok(Some(FileLease(file))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(e) => Err(err(e)),
+    }
+}
+
+// The path outlives registration, partial setup and deletion. Always acquire the
+// in-process mutex first, this lease second, then the agent lock if needed.
+fn try_installation_lock(dir: &Path) -> Result<Option<FileLease>> {
+    #[cfg(test)]
+    let root = dir
+        .ancestors()
+        .nth(3)
+        .ok_or("Invalid test root")?
+        .join(".locks");
+    #[cfg(not(test))]
+    let root = state_dir()?.join("locks");
+    fs::create_dir_all(&root).map_err(err)?;
+    let name = format!("{:x}.lock", Sha256::digest(folder_key(dir)));
+    try_file_lease(&root.join(name))
+}
+
+pub(super) fn installation_lock(dir: &Path) -> Result<FileLease> {
+    try_installation_lock(dir)?.ok_or_else(|| {
+        "Another RunnerDeck operation is using this installation. Try again shortly.".into()
+    })
+}
+const SCHEMA_VERSION: u32 = 1;
+
+fn metadata(dir: &Path) -> Result<Runner> {
+    let runner: Runner = read_json(&dir.join(META))?;
+    if runner.schema_version > SCHEMA_VERSION {
+        return Err(
+            "Runner metadata requires a newer RunnerDeck version. No changes were made.".into(),
+        );
+    }
+    Ok(runner)
 }
 pub(super) fn save(dir: &Path, runner: &Runner) -> Result<()> {
     write_json(&dir.join(META), runner)
 }
 pub(super) fn load(dir: &Path) -> Result<Runner> {
     safe_location(dir)?;
-    read_json(&dir.join(META))
+    let runner = metadata(dir)?;
+    if !location(&runner.repo, &runner.name)?
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&dir.to_string_lossy())
+    {
+        return Err("Runner metadata does not match this folder".into());
+    }
+    Ok(runner)
 }
-pub(super) fn view(dir: &Path, mut runner: Runner) -> Result<RunnerView> {
-    let before = runner.clone();
+pub(super) fn view(dir: &Path, runner: Runner) -> Result<RunnerView> {
+    view_with_status(dir, runner, &mut platform::ServiceSnapshot::default())
+}
+fn view_with_status(
+    dir: &Path,
+    mut runner: Runner,
+    services: &mut platform::ServiceSnapshot,
+) -> Result<RunnerView> {
+    let changed = runner.generation.is_empty() || runner.schema_version < SCHEMA_VERSION;
+    runner.schema_version = SCHEMA_VERSION;
     if runner.generation.is_empty() {
         runner.generation = generation();
     }
     let identity = identity(dir, &runner)?;
-    count_jobs(dir, &mut runner)?;
-    if before != runner {
+    if count_jobs(dir, &mut runner)? || changed {
         save(dir, &runner)?;
     }
     let service = dir.join(".service").is_file();
     let running = if service {
-        service_running(dir)
+        services.running(dir)
     } else {
         foreground_running(dir, &runner)
     };
@@ -128,7 +211,13 @@ struct Store {
     base: PathBuf,
 }
 impl Store {
-    fn inspect(&self, dir: &Path, repo: &str, name: &str) -> Result<Option<RunnerView>> {
+    fn inspect(
+        &self,
+        dir: &Path,
+        repo: &str,
+        name: &str,
+        services: &mut platform::ServiceSnapshot,
+    ) -> Result<Option<RunnerView>> {
         check_path(&self.base, dir)?;
         if is_setting_up(dir) {
             return Ok(None);
@@ -139,10 +228,13 @@ impl Store {
             Err(TryLockError::WouldBlock) => return Ok(slot.last.lock().map_err(err)?.clone()),
             Err(e) => return Err(err(e)),
         };
+        let Some(_lease) = try_installation_lock(dir)? else {
+            return Ok(slot.last.lock().map_err(err)?.clone());
+        };
         *slot.last.lock().map_err(err)? = None;
         let meta = dir.join(META);
         let runner: Runner = if meta.try_exists().map_err(err)? {
-            read_json(&meta)?
+            metadata(dir)?
         } else if dir.join(".runner").try_exists().map_err(err)? {
             // Adopt only registrations whose GitHub identity matches the directory.
             Runner {
@@ -156,7 +248,7 @@ impl Store {
         if !runner.repo.eq_ignore_ascii_case(repo) || runner.name != name {
             return Err("Runner metadata does not match this folder".into());
         }
-        let current = view(dir, runner)?;
+        let current = view_with_status(dir, runner, services)?;
         *slot.last.lock().map_err(err)? = Some(current.clone());
         Ok(Some(current))
     }
@@ -166,6 +258,7 @@ impl Store {
         let mut runners = Vec::new();
         let mut issues = Vec::new();
         let mut present = BTreeSet::new();
+        let mut services = platform::ServiceSnapshot::default();
         let owners = directories(&self.base, &mut issues)?;
         for owner in owners {
             let repos = directories(&owner, &mut issues).unwrap_or_else(|e| {
@@ -188,7 +281,9 @@ impl Store {
                 });
                 for dir in dirs {
                     present.insert(folder_key(&dir));
-                    match file_name(&dir).and_then(|name| self.inspect(&dir, &repository, name)) {
+                    match file_name(&dir)
+                        .and_then(|name| self.inspect(&dir, &repository, name, &mut services))
+                    {
                         Ok(Some(runner)) => runners.push(runner),
                         Ok(None) => {}
                         Err(error) => issues.push(format!("{}: {error}", dir.display())),
@@ -204,6 +299,7 @@ impl Store {
             .retain(|key, slot| present.contains(key) || Arc::strong_count(slot) > 1);
         runners.sort_by_cached_key(|r| r.id.to_lowercase());
         Ok(Snapshot {
+            revision: String::new(),
             root: self.base.to_string_lossy().into_owned(),
             runners,
             issues,
@@ -223,6 +319,21 @@ pub(super) fn discover() -> Result<Snapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lease_ends_even_if_a_duplicate_handle_remains_open() {
+        let path = env::temp_dir().join(generation());
+        let first = try_file_lease(&path).unwrap().unwrap();
+        let duplicate = first.0.try_clone().unwrap();
+        assert!(try_file_lease(&path).unwrap().is_none());
+        drop(first);
+        let second = try_file_lease(&path).unwrap().unwrap();
+        drop(duplicate);
+        assert!(try_file_lease(&path).unwrap().is_none());
+        drop(second);
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn damaged_and_busy_siblings_do_not_block_healthy_runners() {
         let store = Store {

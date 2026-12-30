@@ -1,8 +1,15 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
-import { copyText, invoke, message, type LogChunk, type Runner } from "./api";
+import {
+  copyText,
+  invoke,
+  message,
+  type LogCursor,
+  type LogChunk,
+  type Runner,
+} from "./api";
 import { Icon } from "./ui";
 import type { Theme } from "./theme";
 
@@ -23,17 +30,36 @@ const colours = () => {
 /** Quiet timestamps, and a result you can find while scrolling. */
 const paint = (text: string) =>
   text
-    .replace(
-      /^\[?\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ:?/gm,
-      (time) => `\x1b[90m${time}\x1b[39m`,
-    )
+    .replace(/^\[?\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ:?/gm, "\x1b[90m$&\x1b[39m")
     .replace(
       /( with result: )(\w+)/g,
       (_, before: string, result: string) =>
         `${before}\x1b[${/^Succeeded/.test(result) ? "32" : /^(Failed|Abandoned)$/.test(result) ? "31" : "39"}m${result}\x1b[39m`,
     );
 
+// Reuse only the last measured geometry. No terminal, runner data or DOM
+// references survive disposal.
+let lastFit:
+  { width: number; height: number; cols: number; rows: number } | undefined;
+
 export function Console({ runner, theme }: { runner: Runner; theme: Theme }) {
+  const [archive, setArchive] = useState(0);
+  const [end, setEnd] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const refreshEvents = async () => {
+    setImporting(true);
+    try {
+      await invoke("import_service_events", {
+        id: runner.id,
+        identity: runner.identity,
+      });
+      setArchive(0);
+    } catch (e) {
+      terminal.current?.writeln(message(e));
+    } finally {
+      setImporting(false);
+    }
+  };
   const screen = useRef<HTMLDivElement>(null);
   const terminal = useRef<Terminal>();
   useEffect(() => {
@@ -44,10 +70,19 @@ export function Console({ runner, theme }: { runner: Runner; theme: Theme }) {
       // The terminal measures its font once, so the font has to be there first.
       await document.fonts.load(`450 13px ${FONT}`).catch(() => {});
       if (cancelled || !screen.current) return;
+      const host = screen.current;
+      const size =
+        lastFit &&
+        lastFit.width === host.clientWidth &&
+        lastFit.height === host.clientHeight
+          ? lastFit
+          : undefined;
       const term = new Terminal({
+        cols: size?.cols ?? 80,
+        rows: size?.rows ?? 24,
         disableStdin: true,
         convertEol: true,
-        scrollback: 10000,
+        scrollback: 2000,
         fontFamily: `${FONT}, ui-monospace, "SF Mono", Menlo, Consolas, monospace`,
         fontSize: 13,
         fontWeight: 450,
@@ -58,32 +93,78 @@ export function Console({ runner, theme }: { runner: Runner; theme: Theme }) {
       });
       const fit = new FitAddon();
       term.loadAddon(fit);
-      term.open(screen.current);
-      fit.fit();
-      terminal.current = term;
-      const resize = new ResizeObserver(() => fit.fit());
-      resize.observe(screen.current);
+      const measure = () => {
+        fit.fit();
+        lastFit = {
+          width: host.clientWidth,
+          height: host.clientHeight,
+          cols: term.cols,
+          rows: term.rows,
+        };
+      };
+      const resize = new ResizeObserver(measure);
+      const attach = () => {
+        if (term.element) return;
+        term.open(host);
+        measure();
+        resize.observe(host);
+        terminal.current = term;
+      };
+      const write = (data: string) =>
+        new Promise<void>((done) => term.write(data, done));
       cleanup = () => {
         resize.disconnect();
         term.dispose();
         terminal.current = undefined;
       };
-      const offsets: Record<string, number> = {};
+      const cursors = new Map<string, LogCursor>();
+      let failed = "";
       const poll = async () => {
+        let active = false;
         try {
           const chunks = await invoke<LogChunk[]>("logs", {
             id: runner.id,
-            offsets,
+            identity: runner.identity,
+            offsets: Object.fromEntries(cursors),
+            archive,
           });
           if (cancelled) return;
+          failed = "";
+          setEnd(archive > 0 && !chunks.length);
+          // When the geometry is known, parse the initial backlog before
+          // mounting the viewport. Otherwise xterm updates its scrollbar once
+          // per line. Leave a line feed for the attached viewport to sync.
+          let initial = chunks[0]?.data ?? "";
+          if (!term.element && size && !archive && initial.length >= 4096) {
+            const split = initial.lastIndexOf("\n");
+            if (split > 0 && !initial.includes("\x1b")) {
+              await write(paint(initial.slice(0, split)));
+              if (cancelled) return;
+              initial = initial.slice(split);
+            }
+          }
+          attach();
+          if (archive && !chunks.length) term.writeln("No older sources.");
           for (const chunk of chunks) {
-            offsets[chunk.source] = chunk.offset;
-            if (chunk.data) term.write(paint(chunk.data));
+            if (cancelled) return;
+            cursors.delete(chunk.source);
+            cursors.set(chunk.source, chunk.cursor);
+            if (cursors.size > 32) cursors.delete(cursors.keys().next().value!);
+            const data = chunk === chunks[0] ? initial : chunk.data;
+            if (!data) continue;
+            active = true;
+            if (archive) term.writeln(chunk.source);
+            await write(paint(data));
           }
         } catch (error) {
-          if (!cancelled) term.writeln(`\r\nRunnerDeck: ${message(error)}`);
+          if (!cancelled && failed !== message(error)) {
+            attach();
+            failed = message(error);
+            term.writeln("\r\nRunnerDeck " + failed);
+          }
         }
-        if (!cancelled) timer = setTimeout(poll, 750);
+        if (!cancelled && !archive)
+          timer = setTimeout(poll, active ? 750 : 3000);
       };
       void poll();
     };
@@ -93,7 +174,7 @@ export function Console({ runner, theme }: { runner: Runner; theme: Theme }) {
       clearTimeout(timer);
       cleanup();
     };
-  }, [runner.id]);
+  }, [runner.id, runner.identity, archive]);
   useEffect(() => {
     if (terminal.current) terminal.current.options.theme = colours();
   }, [theme]);
@@ -114,6 +195,33 @@ export function Console({ runner, theme }: { runner: Runner; theme: Theme }) {
           {runner.service ? "Service log" : "Foreground log"}
         </span>
         <span className="rd-console-gap" />
+        {runner.service && /Windows/i.test(navigator.userAgent) && (
+          <button
+            className="rd-console-act"
+            type="button"
+            disabled={importing}
+            onClick={refreshEvents}
+          >
+            Import events
+          </button>
+        )}
+        {!!archive && (
+          <button
+            className="rd-console-act"
+            type="button"
+            onClick={() => setArchive(0)}
+          >
+            Back to live
+          </button>
+        )}
+        <button
+          className="rd-console-act"
+          type="button"
+          disabled={!!archive && end}
+          onClick={() => setArchive((n) => n + 1)}
+        >
+          Older sources
+        </button>
         <button type="button" className="rd-console-act" onClick={copy}>
           <Icon name="copy" />
           Copy

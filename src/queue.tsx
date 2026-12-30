@@ -1,5 +1,6 @@
+import { useVisible } from "./visibility";
 import type { AccountSession } from "./session";
-import { useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useState } from "react";
 import {
   invoke,
   labelsOf,
@@ -45,7 +46,9 @@ export function useQueue(
     error: string;
   });
   const [attempt, setAttempt] = useState(0);
+  const visible = useVisible();
   useEffect(() => {
+    if (!visible) return;
     if (!session.login || !repos) {
       setState({ repos: "", error: "" });
       return;
@@ -74,7 +77,7 @@ export function useQueue(
       live = false;
       clearTimeout(timer);
     };
-  }, [repos, session, open, attempt]);
+  }, [repos, session, open, attempt, visible]);
   const current = state.session === session && state.repos === repos;
   return {
     queue: !repos
@@ -229,7 +232,7 @@ function Row({
   say,
   fix,
   fixDisabled,
-  time,
+  since,
   url,
   onOpen,
 }: {
@@ -239,7 +242,7 @@ function Row({
   say: string;
   fix?: Fix;
   fixDisabled?: boolean;
-  time: string;
+  since: string | null;
   url?: string;
   onOpen: (url: string) => void;
 }) {
@@ -258,7 +261,7 @@ function Row({
           </Button>
         )}
       </div>
-      <span className="step-time">{time}</span>
+      <Elapsed since={since} />
       {url ? (
         <Button
           variant="quiet"
@@ -277,12 +280,10 @@ function Row({
 export function QueueRow({
   entry: { job, say, fix, stuck },
   busy,
-  now,
   onOpen,
 }: {
   entry: Entry;
   busy: ReadonlyMap<string, string>;
-  now: number;
   onOpen: (url: string) => void;
 }) {
   return (
@@ -301,7 +302,7 @@ export function QueueRow({
       say={say}
       fix={fix}
       fixDisabled={fix && busy.has(fix.id)}
-      time={took(job.since, now)}
+      since={job.since}
       url={job.link.url}
       onOpen={onOpen}
     />
@@ -325,12 +326,10 @@ export function heldBehind({ place }: Held, runners: Runner[]) {
 export function HeldRows({
   held,
   runners,
-  now,
   onOpen,
 }: {
   held: Held[];
   runners: Runner[];
-  now: number;
   onOpen: (url: string) => void;
 }) {
   return oldestFirst(held).map((item) => (
@@ -340,20 +339,34 @@ export function HeldRows({
       name={item.name}
       from={join(item.link.workflow, item.link.branch, item.repo)}
       say={heldBehind(item, runners)}
-      time={took(item.since, now)}
+      since={item.since}
       url={item.link.url}
       onOpen={onOpen}
     />
   ));
 }
-/** The time, kept current while a page shows how long things take. */
-export function useNow() {
+// Only elapsed labels subscribe to ticks. Large queue and repository pages
+// need no extra label matching or history sorting when a second passes.
+const Now = createContext(0);
+function Elapsed({ since }: { since: string | null }) {
+  return <span className="step-time">{took(since, useContext(Now))}</span>;
+}
+export function QueueClock({
+  active = true,
+  children,
+}: {
+  active?: boolean;
+  children: React.ReactNode;
+}) {
   const [now, setNow] = useState(Date.now);
+  const visible = useVisible();
   useEffect(() => {
+    if (!active || !visible) return;
+    setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, []);
-  return now;
+  }, [active, visible]);
+  return <Now.Provider value={now}>{children}</Now.Provider>;
 }
 
 export function QueuePage({
@@ -373,7 +386,6 @@ export function QueuePage({
   onSignIn: () => void;
   onError: (error: string) => void;
 }) {
-  const now = useNow();
   const openUrl = (url: string) =>
     void invoke("open_job", { url }).catch((e) => onError(message(e)));
   const { queue, error, refresh } = state;
@@ -390,7 +402,6 @@ export function QueuePage({
         key={entry.job.link.url}
         entry={entry}
         busy={busy}
-        now={now}
         onOpen={openUrl}
       />
     ));
@@ -426,79 +437,80 @@ export function QueuePage({
             </Banner>
           ))
         )}
-        {stuck.length > 0 && (
-          <Section
-            title="Can’t run yet"
-            note="No runner of yours can take these as things are."
-          >
-            {rows(stuck)}
-          </Section>
-        )}
-        {waiting.length > 0 && (
-          <Section
-            title="Waiting"
-            note="Oldest first. GitHub decides the final order."
-          >
-            {rows(waiting)}
-          </Section>
-        )}
-        {bottleneck && (
-          <div className="queue-tip">
-            <span className="small wrap">
-              Only {bottleneck.name} can take{" "}
-              {alone.filter((r) => r === bottleneck).length} of these jobs, one
-              at a time. A second runner like it could start one now.
-            </span>
-            <Button small icon="copy" onClick={() => onDuplicate(bottleneck)}>
-              Duplicate {bottleneck.name}
-            </Button>
-          </div>
-        )}
-        {held.length > 0 && (
-          <Section
-            title="Held by their workflow"
-            note="It only lets one run go at a time, whichever runners are free."
-          >
-            <HeldRows
-              held={held}
-              runners={runners}
-              now={now}
-              onOpen={openUrl}
-            />
-          </Section>
-        )}
-        {signedIn &&
-          !error &&
-          !stuck.length &&
-          !waiting.length &&
-          !held.length && (
-            <p className="body soft" role="status">
-              {!queue
-                ? "Checking GitHub for waiting jobs…"
-                : "Nothing is waiting. New jobs show here until a runner takes them."}
-            </p>
+        <QueueClock
+          active={
+            stuck.length + waiting.length + held.length + working.length > 0
+          }
+        >
+          {stuck.length > 0 && (
+            <Section
+              title="Can’t run yet"
+              note="No runner of yours can take these as things are."
+            >
+              {rows(stuck)}
+            </Section>
           )}
-        {working.length > 0 && (
-          <Section title="Running">
-            {working.map((runner) => (
-              <Row
-                key={runner.id}
-                icon={<MarkIcon mark="now" label="Running" />}
-                name={runner.current_job ?? ""}
-                from={join(
-                  runner.current_link?.workflow,
-                  runner.current_link?.branch,
-                  runner.repo,
-                )}
-                say={runner.name}
-                fix={{ label: "Show", run: () => onShow(runner) }}
-                time={took(runner.current_started, now)}
-                url={runner.current_link?.url}
-                onOpen={openUrl}
-              />
-            ))}
-          </Section>
-        )}
+          {waiting.length > 0 && (
+            <Section
+              title="Waiting"
+              note="Oldest first. GitHub decides the final order."
+            >
+              {rows(waiting)}
+            </Section>
+          )}
+          {bottleneck && (
+            <div className="queue-tip">
+              <span className="small wrap">
+                Only {bottleneck.name} can take{" "}
+                {alone.filter((r) => r === bottleneck).length} of these jobs,
+                one at a time. A second runner like it could start one now.
+              </span>
+              <Button small icon="copy" onClick={() => onDuplicate(bottleneck)}>
+                Duplicate {bottleneck.name}
+              </Button>
+            </div>
+          )}
+          {held.length > 0 && (
+            <Section
+              title="Held by their workflow"
+              note="It only lets one run go at a time, whichever runners are free."
+            >
+              <HeldRows held={held} runners={runners} onOpen={openUrl} />
+            </Section>
+          )}
+          {signedIn &&
+            !error &&
+            !stuck.length &&
+            !waiting.length &&
+            !held.length && (
+              <p className="body soft" role="status">
+                {!queue
+                  ? "Checking GitHub for waiting jobs…"
+                  : "Nothing is waiting. New jobs show here until a runner takes them."}
+              </p>
+            )}
+          {working.length > 0 && (
+            <Section title="Running">
+              {working.map((runner) => (
+                <Row
+                  key={runner.id}
+                  icon={<MarkIcon mark="now" label="Running" />}
+                  name={runner.current_job ?? ""}
+                  from={join(
+                    runner.current_link?.workflow,
+                    runner.current_link?.branch,
+                    runner.repo,
+                  )}
+                  say={runner.name}
+                  fix={{ label: "Show", run: () => onShow(runner) }}
+                  since={runner.current_started}
+                  url={runner.current_link?.url}
+                  onOpen={openUrl}
+                />
+              ))}
+            </Section>
+          )}
+        </QueueClock>
       </div>
     </main>
   );

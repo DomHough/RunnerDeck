@@ -35,6 +35,17 @@ fn is_key(line: &str) -> bool {
         .is_some_and(|k| k.trim().eq_ignore_ascii_case(KEY))
 }
 
+// External hooks remain untouched. They do not run our cleanup, so stopped
+// runners still qualify for the desktop fallback.
+pub(super) fn managed(dir: &Path) -> Result<bool> {
+    let ours = setting(dir)?;
+    if read_optional(&dir.join(".env"))?.lines().any(|s| s == ours) {
+        configured(dir)
+    } else {
+        Ok(false)
+    }
+}
+
 pub(super) fn configured(dir: &Path) -> Result<bool> {
     let env = read_optional(&dir.join(".env"))?;
     let mut entries = env.lines().filter(|s| is_key(s));
@@ -54,7 +65,7 @@ pub(super) fn configured(dir: &Path) -> Result<bool> {
 }
 
 fn replace(path: &Path, text: &str, mode: u32) -> Result<()> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let tmp = path.with_extension(format!("tmp-{}", generation()));
     let mut f = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -91,6 +102,7 @@ fn script(dir: &Path, id: &str, agent: u64, exe: &Path) -> Result<String> {
 fn configure(id: &str, agent: u64, enabled: bool, exe: &Path) -> Result<()> {
     let dir = parse_id(id)?;
 
+    let _lease = installation_lock(&dir)?;
     let _exclusive = lifecycle_lock(agent)?;
     let runner = load(&dir)?;
     check_registration(&dir, &runner, agent)?;
@@ -128,6 +140,7 @@ pub async fn completion_hook(id: String, expected: String, enabled: Option<bool>
         let dir = parse_id(&id)?;
         let slot = entry(&dir)?;
         let _guard = slot.operation.lock().map_err(err)?;
+        let _lease = installation_lock(&dir)?;
         let expected = target(&dir, &expected)?;
         if let Some(on) = enabled {
             configure(&id, expected, on, &env::current_exe().map_err(err)?)?;
@@ -200,26 +213,55 @@ fn run(id: &str, agent: u64) -> Result<()> {
         return Err("Unexpected runner or repository".into());
     }
     verify_worker(&dir)?;
+    complete(&dir, agent, rule).inspect_err(|e| {
+        let _ = record(agent, e);
+    })
+}
+
+fn complete(dir: &Path, agent: u64, rule: Policy) -> Result<()> {
     let _exclusive = lifecycle_lock(agent)?;
-    let path = workspace(&dir, &runner)?;
-    if !path.try_exists().map_err(err)? {
+    let mut runner = load(dir)?;
+    check_registration(dir, &runner, agent)?;
+    let path = workspace(dir, &runner)?;
+    let present = path.try_exists().map_err(err)?;
+    if !present && rule != Policy::AfterJobs {
         return Ok(());
     }
-    let usage = measure(&dir, &path)?;
-    if !rule.due(&usage, 1, seconds(SystemTime::now())) {
-        return Ok(());
+    let before = if present {
+        let state = evidence::inspect(dir, &path, rule)?;
+        if !state.due(rule, 1) {
+            return Ok(());
+        }
+        Some(state)
+    } else {
+        None
+    };
+    count_jobs(dir, &mut runner)?;
+    // The listener records completion only after this synchronous hook returns.
+    let jobs = runner
+        .counts
+        .values()
+        .map(|c| c.jobs)
+        .sum::<u64>()
+        .saturating_add(1);
+    let marker = marker_path(agent)?;
+    let detached = {
+        let _file = policy_lock()?;
+        verify_worker(dir)?;
+        check_registration(dir, &runner, agent)?;
+        if !configured(dir)? || effective(agent)? != rule || workspace(dir, &runner)? != path {
+            return Ok(());
+        }
+        if before.is_none() {
+            return write_json(&marker, &jobs);
+        }
+        detach(dir, &path, &marker, jobs)?
+    };
+    if let Some(before) = before {
+        evidence::remove(dir, &detached, rule, before)?;
     }
-    check_registration(&dir, &runner, agent)?;
-    verify_worker(&dir)?;
-    if !configured(&dir)? || effective(agent)? != rule || workspace(&dir, &runner)? != path {
-        return Ok(());
-    }
-    let detached = detach(&dir, &path)?;
-    remove_detached(&detached)?;
-    println!(
-        "RunnerDeck finished workspace cleanup ({} bytes).",
-        usage.workspace()
-    );
+    record(agent, "Completion hook cleared the workspace")?;
+    println!("RunnerDeck finished workspace cleanup.");
     Ok(())
 }
 

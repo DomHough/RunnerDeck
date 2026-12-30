@@ -1,3 +1,4 @@
+import { useVisible } from "./visibility";
 import { useEffect, useState, useRef } from "react";
 import {
   invoke,
@@ -24,7 +25,9 @@ export function useJob(runner: Runner, wanted: boolean) {
   const [attempt, setAttempt] = useState(0);
   const isRunning = useRef(running);
   isRunning.current = running;
+  const visible = useVisible();
   useEffect(() => {
+    if (!visible) return;
     if (!wanted || !key || !linked) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
@@ -54,7 +57,7 @@ export function useJob(runner: Runner, wanted: boolean) {
       live = false;
       clearTimeout(timer);
     };
-  }, [runner.id, key, linked, wanted, attempt]);
+  }, [visible, runner.id, key, linked, wanted, attempt]);
   return {
     job: found && found.key === key ? found.job : undefined,
     error: failure.key === key ? failure.error : "",
@@ -75,13 +78,17 @@ export const linkOf = (job: Job): JobLink => ({
 /** The output of one step: nearly live while the job runs, from GitHub once it has ended. */
 export function useOutput(runner: string, job: Job, step: Step | undefined) {
   const ended = job.status === "completed";
-  const key = step ? `${job.html_url}#${step.number}` : "";
-  const [output, setOutput] = useState({ key: "", text: "" });
-  const [failed, setFailed] = useState(false);
+  const { url, workflow, branch, queued } = linkOf(job);
   const from = step?.started_at ?? "";
   const to = step?.completed_at ?? null;
+  const key = step ? JSON.stringify([runner, url, step.number, from]) : "";
+  const [output, setOutput] = useState({ key: "", text: "", final: "" });
+  const final = ended ? (to ?? "completed") : "";
+  const complete = output.key === key && ended && output.final === final;
+  const [failed, setFailed] = useState(false);
+  const visible = useVisible();
   useEffect(() => {
-    if (!key || !from) return;
+    if (!visible || !key || !from || complete) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     let tries = 0;
@@ -93,13 +100,19 @@ export function useOutput(runner: string, job: Job, step: Step | undefined) {
           id: runner,
           from,
           to,
-          link: ended ? linkOf(job) : null,
+          link: ended ? { url, workflow, branch, queued } : null,
         });
       } catch {
         // GitHub can take a moment to have the log of a job that just ended.
       }
       if (!live) return;
-      if (text) setOutput({ key, text });
+      if (text) {
+        setOutput((old) =>
+          old.key === key && old.text === text && old.final === final
+            ? old
+            : { key, text, final },
+        );
+      }
       if (!ended) timer = setTimeout(read, 1500);
       else if (!text && ++tries < 6) timer = setTimeout(read, 5000);
       else if (!text) setFailed(true);
@@ -109,6 +122,19 @@ export function useOutput(runner: string, job: Job, step: Step | undefined) {
       live = false;
       clearTimeout(timer);
     };
-  }, [runner, key, from, to, ended, job]);
+  }, [
+    visible,
+    runner,
+    key,
+    from,
+    to,
+    ended,
+    complete,
+    final,
+    url,
+    workflow,
+    branch,
+    queued,
+  ]);
   return { text: output.key === key ? output.text : "", failed };
 }

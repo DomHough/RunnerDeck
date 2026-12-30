@@ -13,7 +13,14 @@ import { App } from "../src/app";
 import { useUpdates } from "../src/updates";
 import { useWorkflows } from "../src/labels";
 import { Session, createSession } from "../src/session";
-import { heldBehind, useQueue, sortQueue } from "../src/queue";
+import { useOutput } from "../src/job";
+import {
+  heldBehind,
+  QueueClock,
+  QueueRow,
+  useQueue,
+  sortQueue,
+} from "../src/queue";
 import { useInstalls } from "../src/installs";
 import { copyNames } from "../src/new-runner";
 
@@ -57,9 +64,15 @@ beforeEach(() => {
         return { issues: [], root: "/", runners };
       case "auth_status":
         return "me";
+      case "sync_labels":
+        return {
+          status: runners[0]?.running ? "online" : "offline",
+          busy: false,
+        };
       case "runner_action":
         return warning;
-      case "workflow_requirements":
+      case "workflow_sources":
+        return { branch: "main", sha: "123", files: {}, warnings: [] };
       case "machine_labels":
         return [];
       case "job_queue":
@@ -119,7 +132,7 @@ it.each([true, null])(
       accepted: undefined,
     });
     warning = null;
-    fireEvent.click(screen.getByText("Stop anyway"));
+    fireEvent.click(screen.getByText(busy ? "Check again" : "Stop anyway"));
     await tick();
     expect(call).toHaveBeenCalledWith("runner_action", {
       id: runner.id,
@@ -339,6 +352,9 @@ it("configures completion cleanup while online but limits manual cleanup to stop
     if (command === "runner_storage")
       return {
         available: 1024,
+        present: true,
+        detached: [],
+        last_attempt: null,
         builds: 2 ** 30,
         checkout: 0,
         tools: 0,
@@ -386,4 +402,247 @@ it("configures completion cleanup while online but limits manual cleanup to stop
   runners = [{ ...runner, identity: "other:42" }];
   await tick(2000);
   expect(screen.queryByRole("dialog")).toBeNull();
+});
+it("coalesces workflow reads and isolates the cache by account", async () => {
+  const a = createSession("a"),
+    b = createSession("b");
+  const { requestScan } = await import("../src/workflow-scan");
+  const first = requestScan(a, "a/b");
+  expect(requestScan(a, "a/b")).toBe(first);
+  await first;
+  await requestScan(a, "a/b");
+  await requestScan(b, "a/b");
+  expect(
+    call.mock.calls
+      .filter(([c]) => c === "workflow_sources")
+      .map(([, args]) => (args as { known: string | null }).known),
+  ).toEqual([null, "123", null]);
+  for (let i = 0; i < 9; i++) await requestScan(a, "a/" + i);
+  expect(a.workflows.size).toBe(8);
+  expect(b.workflows.size).toBe(1);
+});
+it("pauses hidden snapshots and wakes immediately with the new job status", async () => {
+  const base = call.getMockImplementation()!;
+  call.mockImplementation(async (c, args) =>
+    c === "sync_labels"
+      ? { status: "online", busy: !!runners[0]?.jobs }
+      : base(c, args),
+  );
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  try {
+    runners = [
+      runner,
+      {
+        ...runner,
+        registered: false,
+        id: "a/b/two",
+        name: "two",
+        identity: "def:partial",
+      },
+    ];
+    render(<App />);
+    await tick();
+    expect(screen.getByText(/1 of 1 running · 1 incomplete/)).toBeTruthy();
+    expect(screen.getByText(/No active job/)).toBeTruthy();
+    hidden.mockReturnValue(true);
+    fireEvent(document, new Event("visibilitychange"));
+    const count = call.mock.calls.length;
+    runners = [{ ...runner, jobs: 1 }];
+    await tick(70000);
+    expect(call.mock.calls.length).toBe(count);
+    hidden.mockReturnValue(false);
+    fireEvent(document, new Event("visibilitychange"));
+    await tick();
+    expect(screen.getByText(/Job active/)).toBeTruthy();
+    expect(screen.queryByText(/No active job/)).toBeNull();
+  } finally {
+    hidden.mockRestore();
+  }
+});
+it("expires a verified idle state while a later check is pending", async () => {
+  const base = call.getMockImplementation()!;
+  let reads = 0;
+  const pending = deferred();
+  call.mockImplementation(async (c, args) =>
+    c === "sync_labels" && reads++ > 0 ? pending.promise : base(c, args),
+  );
+  render(<App />);
+  await tick();
+  expect(screen.getByText(/No active job/)).toBeTruthy();
+  await tick(45001);
+  expect(screen.queryByText(/No active job/)).toBeNull();
+  pending.resolve({ status: "online", busy: true });
+  await tick();
+  expect(screen.getByText(/Job active/)).toBeTruthy();
+});
+
+it("keeps identical job records and updates the history day after midnight", async () => {
+  const when = new Date(2026, 11, 28, 23, 59, 50);
+  vi.setSystemTime(when);
+  const job = {
+    at: when.toISOString(),
+    name: "same build",
+    result: "Succeeded",
+    started: null,
+    link: null,
+  };
+  runners = [
+    {
+      ...runner,
+      jobs: 3,
+      recent: [{ ...job, at: "invalid" }, job, job],
+    },
+  ];
+  render(<App />);
+  await tick();
+  const rows = () => document.querySelectorAll(".step.past");
+  expect(rows()).toHaveLength(3);
+  expect(screen.getByText("Unknown date")).toBeTruthy();
+  expect(screen.getByText("Today")).toBeTruthy();
+  await tick(30001);
+  expect(screen.getByText("Yesterday")).toBeTruthy();
+  expect(rows()).toHaveLength(3);
+});
+
+it("reuses history briefly and releases it on timeout, hide or new jobs", async () => {
+  const job = {
+    at: "2026-12-29T07:00:00Z",
+    name: "first build",
+    result: "Succeeded",
+    started: null,
+    link: null,
+  };
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  const history = () => fireEvent.click(screen.getByText("History"));
+  const output = () => fireEvent.click(screen.getByText("Runner output"));
+  const row = () => document.querySelector(".step.past");
+  try {
+    runners = [{ ...runner, recent: [job], jobs: 1 }];
+    render(<App />);
+    await tick();
+    history();
+    const first = row();
+    expect(first).toBeTruthy();
+    output();
+    await tick(1000);
+    expect(row()?.closest("[hidden]")).toBeTruthy();
+    history();
+    expect(row()).toBe(first);
+    expect(row()?.closest("[hidden]")).toBeNull();
+    output();
+    await tick(4999);
+    expect(row()).toBe(first);
+    await tick(1);
+    expect(row()).toBeNull();
+    history();
+    output();
+    hidden.mockReturnValue(true);
+    fireEvent(document, new Event("visibilitychange"));
+    expect(row()).toBeNull();
+    hidden.mockReturnValue(false);
+    fireEvent(document, new Event("visibilitychange"));
+    await tick();
+    expect(row()).toBeNull();
+    history();
+    output();
+    runners = [{ ...runner, recent: [{ ...job, name: "new build" }], jobs: 2 }];
+    await tick(2000);
+    expect(row()).toBeNull();
+    history();
+    expect(row()?.textContent).toContain("new build");
+  } finally {
+    hidden.mockRestore();
+  }
+});
+
+it("updates only elapsed cells and suspends the queue clock when hidden or idle", async () => {
+  const since = new Date(Date.now() - 5000).toISOString();
+  const job = {
+    repo: "a/b",
+    name: "build",
+    labels: [],
+    since,
+    link: { url: "", workflow: "", branch: "", queued: null },
+  };
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  const Rows = vi.fn(() => (
+    <ul>
+      <QueueRow
+        entry={{ job, say: "waiting", stuck: false }}
+        busy={new Map()}
+        onOpen={vi.fn()}
+      />
+    </ul>
+  ));
+  try {
+    const timers = vi.getTimerCount();
+    const { rerender } = render(
+      <QueueClock>
+        <Rows />
+      </QueueClock>,
+    );
+    expect(screen.getByText("5s")).toBeTruthy();
+    await tick(3000);
+    expect(screen.getByText("8s")).toBeTruthy();
+    expect(Rows).toHaveBeenCalledTimes(1);
+    hidden.mockReturnValue(true);
+    fireEvent(document, new Event("visibilitychange"));
+    await tick(5000);
+    expect(screen.getByText("8s")).toBeTruthy();
+    hidden.mockReturnValue(false);
+    fireEvent(document, new Event("visibilitychange"));
+    expect(screen.getByText("13s")).toBeTruthy();
+    rerender(<QueueClock active={false}>{null}</QueueClock>);
+    expect(vi.getTimerCount()).toBe(timers);
+  } finally {
+    hidden.mockRestore();
+  }
+});
+
+it("does not restart output polling for identical jobs or redownload completed steps", async () => {
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  const step = {
+    name: "test",
+    number: 2,
+    status: "in_progress",
+    conclusion: null,
+    started_at: "2026-12-29T07:00:00Z",
+    completed_at: null,
+  };
+  const job = {
+    ...step,
+    created_at: null,
+    html_url: "https://github.com/a/b/actions/runs/11/job/22",
+    workflow_name: "build",
+    head_branch: "main",
+    steps: [step],
+  };
+  call.mockResolvedValue("result");
+  try {
+    const { rerender, result } = renderHook(
+      ({ status, number }) =>
+        useOutput(runner.id, { ...job, status }, { ...step, number }),
+      { initialProps: { status: "in_progress", number: 2 } },
+    );
+    await tick(1000);
+    rerender({ status: "in_progress", number: 2 });
+    expect(call).toHaveBeenCalledTimes(1);
+    await tick(500);
+    expect(call).toHaveBeenCalledTimes(2);
+    rerender({ status: "completed", number: 2 });
+    await tick();
+    expect(result.current.text).toBe("result");
+    expect(call).toHaveBeenCalledTimes(3);
+    hidden.mockReturnValue(true);
+    fireEvent(document, new Event("visibilitychange"));
+    hidden.mockReturnValue(false);
+    fireEvent(document, new Event("visibilitychange"));
+    await tick(6000);
+    expect(call).toHaveBeenCalledTimes(3);
+    rerender({ status: "completed", number: 3 });
+    await tick();
+    expect(call).toHaveBeenCalledTimes(4);
+  } finally {
+    hidden.mockRestore();
+  }
 });

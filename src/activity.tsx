@@ -1,6 +1,7 @@
+import { useVisible } from "./visibility";
 import { linkOf, useJob, useOutput } from "./job";
 import { useSession } from "./session";
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   invoke,
   message,
@@ -87,6 +88,7 @@ export function MarkIcon({ mark, label }: { mark: Mark; label: string }) {
 const relative = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
 function ago(from: string, now: number) {
   const minutes = Math.floor((now - time(from)) / 60_000);
+  if (!Number.isFinite(minutes)) return "Unknown time";
   if (minutes < 1) return "just now";
   if (minutes < 60) return relative.format(-minutes, "minute");
   if (minutes < 1440) return relative.format(-Math.floor(minutes / 60), "hour");
@@ -250,37 +252,38 @@ function Steps({
   );
 }
 
-const dayOf = (at: string, now: number) => {
-  const date = new Date(time(at));
-  const midnight = new Date(now).setHours(0, 0, 0, 0);
-  const days = Math.round(
-    (midnight - new Date(date).setHours(0, 0, 0, 0)) / 86_400_000,
-  );
-  return days <= 0
-    ? "Today"
-    : days === 1
-      ? "Yesterday"
-      : date.toLocaleDateString([], {
-          weekday: "long",
-          day: "numeric",
-          month: "long",
-        });
+// Reuse the locale data across all 100 rows and subsequent history visits.
+const dayLabel = new Intl.DateTimeFormat(undefined, {
+  weekday: "long",
+  day: "numeric",
+  month: "long",
+});
+const clockLabel = new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit",
+  minute: "2-digit",
+});
+const midnight = (at: number) => new Date(at).setHours(0, 0, 0, 0);
+const dayOf = (day: number, today: number) => {
+  if (!Number.isFinite(day)) return "Unknown date";
+  const days = Math.round((today - day) / 86_400_000);
+  return days <= 0 ? "Today" : days === 1 ? "Yesterday" : dayLabel.format(day);
 };
-function History({
-  runner,
-  now,
+const History = memo(function History({
+  recent,
+  today,
   onOpen,
 }: {
-  runner: Runner;
-  now: number;
+  recent: Finished[];
+  today: number;
   onOpen: (url: string) => void;
 }) {
-  const days: { day: string; jobs: Finished[] }[] = [];
-  for (const job of [...runner.recent].reverse()) {
-    const day = dayOf(job.at, now);
+  const days: { day: number; jobs: { job: Finished; at: number }[] }[] = [];
+  for (const job of [...recent].reverse()) {
+    const at = time(job.at);
+    const day = midnight(at);
     const last = days.at(-1);
-    if (last?.day === day) last.jobs.push(job);
-    else days.push({ day, jobs: [job] });
+    if (last && Object.is(last.day, day)) last.jobs.push({ job, at });
+    else days.push({ day, jobs: [{ job, at }] });
   }
   if (!days.length)
     return (
@@ -291,11 +294,11 @@ function History({
     );
   return (
     <div className="job scroll">
-      {days.map(({ day, jobs }) => (
-        <section key={day}>
-          <h3 className="small soft day">{day}</h3>
+      {days.map(({ day, jobs }, section) => (
+        <section key={section}>
+          <h3 className="small soft day">{dayOf(day, today)}</h3>
           <ul>
-            {jobs.map((job) => {
+            {jobs.map(({ job, at }, index) => {
               const result = RESULTS[job.result] ?? "cancel";
               const mark = (
                 { ok: "done", fail: "fail", cancel: "skip" } as const
@@ -315,15 +318,12 @@ function History({
                   </span>
                   <span className="step-time">{took(job.started, job.at)}</span>
                   <span className="step-time">
-                    {new Date(time(job.at)).toLocaleTimeString([], {
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    })}
+                    {Number.isFinite(at) ? clockLabel.format(at) : "—"}
                   </span>
                 </>
               );
               return (
-                <li key={job.at + job.name}>
+                <li key={job.at + job.name + ":" + index}>
                   {link ? (
                     <button
                       type="button"
@@ -353,11 +353,12 @@ function History({
       </p>
     </div>
   );
-}
+});
 
 type Tab = "job" | "history" | "output";
 /** Finds jobs on GitHub that finished while RunnerDeck wasn't there to see them. */
 export function useHistoryLinks(runners: Runner[], signedIn: boolean) {
+  const visible = useVisible();
   const { history: lookedUp } = useSession();
   const wanted = runners.flatMap((runner) => {
     const last = runner.recent[runner.recent.length - 1] as
@@ -373,7 +374,7 @@ export function useHistoryLinks(runners: Runner[], signedIn: boolean) {
   });
   const jobs = JSON.stringify(wanted);
   useEffect(() => {
-    if (!signedIn || jobs === "[]") return;
+    if (!visible || !signedIn || jobs === "[]") return;
     const timer = setTimeout(() => {
       for (const { id, identity, at } of JSON.parse(jobs) as typeof wanted) {
         lookedUp.set(identity, at);
@@ -381,7 +382,7 @@ export function useHistoryLinks(runners: Runner[], signedIn: boolean) {
       }
     }, 1500);
     return () => clearTimeout(timer);
-  }, [signedIn, jobs, lookedUp]);
+  }, [signedIn, jobs, lookedUp, visible]);
 }
 
 export function Activity({
@@ -401,23 +402,43 @@ export function Activity({
   const last = runner.recent[runner.recent.length - 1] as Finished | undefined;
   // Follows the runner until someone picks a tab.
   const [picked, setPicked] = useState<Tab>();
-  const tab = picked ?? (running || last?.link ? "job" : "output");
+  const tab = picked ?? (running || !last || last.link ? "job" : "history");
   const { job, error, retry } = useJob(runner, signedIn && tab === "job");
   const [now, setNow] = useState(Date.now);
-  const ticking = running || (!!job && job.status !== "completed");
+  const visible = useVisible();
+  // Avoid rebuilding 100 rows when someone briefly checks the runner log.
+  // Only the current runner's unchanged history is eligible for reuse.
+  const [previousHistory, setPreviousHistory] = useState<Finished[]>();
+  const reuseHistory =
+    visible && tab === "output" && previousHistory === runner.recent;
   useEffect(() => {
+    if (!previousHistory) return;
+    if (!reuseHistory) {
+      setPreviousHistory(undefined);
+      return;
+    }
+    const release = setTimeout(() => setPreviousHistory(undefined), 5000);
+    return () => clearTimeout(release);
+  }, [previousHistory, reuseHistory]);
+  const ticking =
+    tab === "job" && (running || (!!job && job.status !== "completed"));
+  useEffect(() => {
+    if (!visible || tab === "output") return;
     const timer = setInterval(
       () => setNow(Date.now()),
       ticking ? 1000 : 30_000,
     );
     setNow(Date.now());
     return () => clearInterval(timer);
-  }, [ticking]);
+  }, [tab, ticking, visible]);
 
   useHistoryLinks([runner], signedIn);
 
-  const openUrl = (url: string) =>
-    void invoke("open_job", { url }).catch((e) => onError(message(e)));
+  const openUrl = useCallback(
+    (url: string) =>
+      void invoke("open_job", { url }).catch((e) => onError(message(e))),
+    [onError],
+  );
   const name = job?.name ?? runner.current_job ?? last?.name;
   const link = job ? linkOf(job) : running ? runner.current_link : last?.link;
   const failed = job
@@ -487,14 +508,28 @@ export function Activity({
               { value: "output", label: "Runner output" },
             ]}
             value={tab}
-            onChange={setPicked}
+            onChange={(next) => {
+              setPreviousHistory(
+                tab === "history" && next === "output"
+                  ? runner.recent
+                  : undefined,
+              );
+              setPicked(next);
+            }}
           />
         </div>
       </header>
-      {tab === "output" ? (
+      {(tab === "history" || reuseHistory) && (
+        <div className="activity-history" hidden={tab !== "history"}>
+          <History
+            recent={runner.recent}
+            today={midnight(now)}
+            onOpen={openUrl}
+          />
+        </div>
+      )}
+      {tab === "history" ? null : tab === "output" ? (
         <Console runner={runner} theme={theme} />
-      ) : tab === "history" ? (
-        <History runner={runner} now={now} onOpen={openUrl} />
       ) : job && signedIn ? (
         <Steps
           key={job.html_url}

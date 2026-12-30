@@ -1,0 +1,114 @@
+.perf {
+  font-variant-numeric: tabular-nums;
+}
+.perf-cards {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+}
+.perf-cards > div,
+.perf-plan {
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 14px;
+}
+.perf-cards > div,
+.perf small,
+.perf th {
+  color: var(--ink-soft);
+  font-size: 12px;
+}
+.perf-cards strong {
+  display: block;
+  font-size: 23px;
+  color: var(--ink);
+  margin: 7px 0;
+}
+.perf-cards > div:last-child strong,
+.perf [data-outcome="Succeeded"] {
+  color: var(--ink);
+}
+.perf-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.perf h3 {
+  font-size: 15px;
+  margin: 20px 0 12px;
+}
+.perf-worker,
+.perf td,
+.perf th {
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+}
+.perf-worker time {
+  flex-shrink: 0;
+}
+.perf-plan {
+  margin-top: 16px;
+}
+.perf-plan h3,
+.perf-plan label {
+  margin: 0;
+}
+.perf-controls {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+.perf > select {
+  margin-bottom: 12px;
+  max-width: 100%;
+}
+.perf select {
+  background: var(--raised);
+  color: var(--ink);
+  padding: 4px 8px;
+  border: 1px solid var(--edge);
+  border-radius: 5px;
+}
+.perf-plan strong {
+  display: block;
+  margin-top: 10px;
+  color: var(--warn);
+}
+.perf-plan code {
+  color: var(--ink);
+}
+.perf-plan p {
+  margin: 8px 0 0;
+}
+.perf table {
+  width: 100%;
+  text-align: left;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.perf td:first-child {
+  width: 42%;
+  padding-right: 12px;
+}
+.perf th {
+  font-weight: 500;
+}
+.perf [data-outcome="Failed"] {
+  color: var(--fail);
+}
+
+.perf {
+  overflow-wrap: anywhere;
+  margin-top: 18px;
+}
+.perf-line,
+.perf-controls {
+  flex-wrap: wrap;
+}
+@media (max-width: 1080px) {
+  .perf-cards {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}

@@ -1,4 +1,5 @@
 pub mod completion;
+mod evidence;
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 use sysinfo::{ProcessesToUpdate, System};
@@ -21,6 +22,9 @@ pub struct Usage {
     logs: u64,
     other: u64,
     available: Option<u64>,
+    present: bool,
+    detached: Vec<String>,
+    last_attempt: Option<String>,
     #[serde(skip)]
     latest: u64,
 }
@@ -47,7 +51,7 @@ impl Policy {
         }
     }
     fn due(self, usage: &Usage, jobs: u64, now: u64) -> bool {
-        usage.workspace() > 0
+        (usage.present || usage.workspace() > 0)
             && match self {
                 Self::Retain => false,
                 Self::AfterJobs => jobs > 0,
@@ -143,6 +147,7 @@ pub async fn save_storage_policy(
         }
         let path = policy_path(agent)?;
         let _guard = POLICY_LOCK.lock().map_err(err)?;
+        let _file = policy_lock()?;
         if let Some(p) = value {
             p.validate()?;
             write_json(&path, &p)?;
@@ -155,19 +160,18 @@ pub async fn save_storage_policy(
 }
 
 // Also serialize starts and mode changes from other RunnerDeck instances.
-pub fn lifecycle_lock(agent: u64) -> Result<fs::File> {
+pub(super) fn lifecycle_lock(agent: u64) -> Result<FileLease> {
+    file_lock(&format!("runner-{agent}.lock"))
+}
+
+fn policy_lock() -> Result<FileLease> {
+    file_lock("policies.lock")
+}
+fn file_lock(name: &str) -> Result<FileLease> {
     let dir = storage_dir()?;
     fs::create_dir_all(&dir).map_err(err)?;
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(dir.join(format!("runner-{agent}.lock")))
-        .map_err(err)?;
-    file.try_lock()
-        .map_err(|_| "Runner is already being managed. Try again shortly.")?;
-    Ok(file)
+    try_file_lease(&dir.join(name))?
+        .ok_or_else(|| "Runner is already being managed. Try again shortly.".into())
 }
 
 fn linked(m: &fs::Metadata) -> bool {
@@ -227,6 +231,17 @@ fn measure(dir: &Path, workspace: &Path) -> Result<Usage> {
         for entry in fs::read_dir(&parent).map_err(err)? {
             let entry = entry.map_err(err)?;
             let path = entry.path();
+            if path == workspace {
+                usage.present = true;
+            }
+            if parent == dir
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".runnerdeck-clean-")
+            {
+                usage.detached.push(path.display().to_string());
+            }
             let m = match fs::symlink_metadata(&path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 r => r.map_err(err)?,
@@ -282,7 +297,7 @@ fn measure(dir: &Path, workspace: &Path) -> Result<Usage> {
     Ok(usage)
 }
 
-fn stopped(dir: &Path, runner: &Runner) -> Result<()> {
+pub(super) fn stopped(dir: &Path, runner: &Runner) -> Result<()> {
     if foreground_running(dir, runner) || !platform::service_stopped(dir)? {
         return Err("Wait for all jobs to finish and stop the runner first.".into());
     }
@@ -343,6 +358,7 @@ fn clean(dir: &Path, expected: &str, automatic: bool) -> Result<()> {
         .operation
         .try_lock()
         .map_err(|_| "Runner is busy. Try again later.")?;
+    let _lease = installation_lock(dir)?;
     let agent = target(dir, expected)?;
     clean_checked(
         dir,
@@ -374,15 +390,14 @@ fn clean_checked(
     };
     if automatic
         && (rule == Policy::Retain
-            || (matches!(rule, Policy::AfterJobs | Policy::Limit(_))
-                && completion::configured(dir)?))
+            || (matches!(rule, Policy::AfterJobs | Policy::Limit(_)) && completion::managed(dir)?))
     {
         return Ok(());
     }
     check_local(dir, &runner)?;
     count_jobs(dir, &mut runner)?;
     let jobs: u64 = runner.counts.values().map(|c| c.jobs).sum();
-    let marker = storage_dir()?.join(format!("cleaned-{agent}.json"));
+    let marker = marker_path(agent)?;
     let last: u64 = if rule == Policy::AfterJobs && marker.try_exists().map_err(err)? {
         read_json(&marker)?
     } else {
@@ -391,49 +406,55 @@ fn clean_checked(
     if rule == Policy::AfterJobs && jobs <= last {
         return Ok(());
     }
-    let usage = measure(dir, &path)?;
-    if automatic
-        && !rule.due(
-            &usage,
-            jobs.saturating_sub(last),
-            seconds(SystemTime::now()),
-        )
-    {
+    let before = evidence::inspect(dir, &path, rule)?;
+    if automatic && !before.due(rule, jobs.saturating_sub(last)) {
         return Ok(());
     }
     verify_offline(fetch(&runner, agent))?;
     check_local(dir, &runner)?;
-    verify(dir, &format!("{}:{agent}", runner.generation))?;
-    let _policy_guard = POLICY_LOCK.lock().map_err(err)?;
-    if automatic && effective(agent)? != rule {
-        return Ok(());
+    if workspace(dir, &runner)? != path || evidence::inspect(dir, &path, rule)? != before {
+        return Err("Workspace changed while checking job status. Cleanup skipped.".into());
     }
-    if workspace(dir, &runner)? != path {
-        return Err("Workspace changed".into());
-    }
-    let detached = detach(dir, &path)?;
-    drop(_policy_guard);
-    let recorded = write_json(&marker, &jobs);
-    remove_detached(&detached)?;
-    recorded.map_err(|e| format!("Workspace cleared but job count could not be recorded: {e}"))
+    let detached = {
+        let _guard = POLICY_LOCK.lock().map_err(err)?;
+        let _file = policy_lock()?;
+        verify(dir, &format!("{}:{agent}", runner.generation))?;
+        if automatic
+            && (effective(agent)? != rule
+                || (matches!(rule, Policy::AfterJobs | Policy::Limit(_))
+                    && completion::managed(dir)?))
+        {
+            return Ok(());
+        }
+        if workspace(dir, &runner)? != path {
+            return Err("Workspace changed".into());
+        }
+        detach(dir, &path, &marker, jobs)?
+    };
+    evidence::remove(dir, &detached, rule, before)?;
+    record(agent, "Workspace cleared")
 }
 
-fn detach(dir: &Path, path: &Path) -> Result<PathBuf> {
-    // Detach in one same-filesystem rename. Never recurse into a newly created checkout.
-    let detached = dir.join(format!(
-        ".runnerdeck-clean-{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(err)?
-            .as_nanos()
-    ));
+fn marker_path(agent: u64) -> Result<PathBuf> {
+    Ok(storage_dir()?.join(format!("cleaned-{agent}.json")))
+}
+fn attempt_path(agent: u64) -> Result<PathBuf> {
+    Ok(storage_dir()?.join(format!("attempt-{agent}.json")))
+}
+fn record(agent: u64, message: &str) -> Result<()> {
+    let path = attempt_path(agent)?;
+    if read_json::<String>(&path).as_deref() != Ok(message) {
+        write_json(&path, &message)?;
+    }
+    Ok(())
+}
+fn detach(dir: &Path, path: &Path, marker: &Path, jobs: u64) -> Result<PathBuf> {
+    // Record the boundary before we expose an empty slot for a new checkout.
+    // A failed rename leaves the existing files for manual cleanup.
+    let detached = dir.join(format!(".runnerdeck-clean-{}", generation()));
+    write_json(marker, &jobs)?;
     fs::rename(path, &detached).map_err(err)?;
     Ok(detached)
-}
-
-fn remove_detached(detached: &Path) -> Result<()> {
-    fs::remove_dir_all(detached)
-        .map_err(|e| format!("Incomplete cleanup at {}: {e}", detached.display()))
 }
 
 #[tauri::command]
@@ -441,8 +462,9 @@ pub async fn runner_storage(id: String, expected: String) -> Result<Usage> {
     background(move || {
         let dir = parse_id(&id)?;
         let runner = verify(&dir, &expected)?;
-        target(&dir, &expected)?;
+        let agent = target(&dir, &expected)?;
         let mut usage = measure(&dir, &workspace(&dir, &runner)?)?;
+        usage.last_attempt = read_json(&attempt_path(agent)?).ok();
         let disks = sysinfo::Disks::new_with_refreshed_list();
         usage.available = disks
             .list()
@@ -482,6 +504,7 @@ pub fn schedule() {
                 continue;
             }
             if let Err(e) = clean(&dir, &format!("{}:{agent}", runner.generation), true) {
+                let _ = record(agent, &e);
                 eprintln!("Storage cleanup deferred for {}: {e}", runner.name);
             }
         }
@@ -489,200 +512,4 @@ pub fn schedule() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn status(state: &str, busy: bool) -> Result<Value> {
-        serde_json::from_value(
-            serde_json::json!({"id":42,"name":"build","busy":busy,"status":state,"labels":[]}),
-        )
-        .map_err(err)
-    }
-    #[test]
-    fn thresholds() {
-        let usage = Usage {
-            builds: 1 << 30,
-            latest: 100,
-            ..Default::default()
-        };
-        assert!(!Policy::Retain.due(&usage, 1, 90000));
-        assert!(!Policy::AfterJobs.due(&usage, 0, 90000));
-        assert!(Policy::AfterJobs.due(&usage, 1, 100));
-        assert!(!Policy::Inactive(1).due(&usage, 2, 3699));
-        assert!(Policy::Inactive(1).due(&usage, 2, 3700));
-        assert!(!Policy::Limit(1).due(&usage, 0, 0));
-        assert!(Policy::Limit(1).due(
-            &Usage {
-                checkout: 1,
-                ..usage
-            },
-            0,
-            0
-        ));
-        assert!(Policy::Limit(0).validate().is_err());
-        assert!(Policy::Inactive(0).validate().is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn detects_detached_worker_without_saved_pid() {
-        let dir = env::temp_dir().join(format!(
-            "rd-worker-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(dir.join("bin")).unwrap();
-        let exe = dir.join("bin/Runner.Worker");
-        fs::copy("/bin/sleep", &exe).unwrap();
-        let runner = Runner {
-            repo: "owner/project".into(),
-            name: "build".into(),
-            labels: String::new(),
-            pid: None,
-            ..Default::default()
-        };
-        let mut worker = Command::new(&exe).arg("30").spawn().unwrap();
-        thread::sleep(Duration::from_millis(100));
-        let result = stopped(&dir, &runner);
-        let _ = worker.kill();
-        worker.wait().unwrap();
-        fs::remove_dir_all(dir).unwrap();
-        assert_eq!(
-            result,
-            Err("A local runner process is still active.".into())
-        );
-    }
-
-    #[test]
-    fn cleanup_safety_and_scope() {
-        let base = env::temp_dir().join(format!(
-            "rd-storage-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        TEST_ROOT.with(|r| *r.borrow_mut() = Some(base.clone()));
-        let dir = location("owner/project", "build").unwrap();
-        let path = dir.join("_work/project");
-        fs::create_dir_all(path.join("project/target")).unwrap();
-        fs::create_dir_all(dir.join("_work/_tool")).unwrap();
-        fs::write(path.join("project/target/bin"), "12345").unwrap();
-        fs::write(path.join("project/source"), "abc").unwrap();
-        fs::write(dir.join("_work/_tool/node"), "1234").unwrap();
-        fs::write(dir.join(OUTPUT), "12").unwrap();
-        let config = |folder: &str, id: u64| {
-            fs::write(dir.join(".runner"),serde_json::json!({"agentId":id,"agentName":"build","gitHubUrl":"https://github.com/owner/project","workFolder":folder}).to_string()).unwrap()
-        };
-        config("_work", 42);
-        let mut runner = Runner {
-            repo: "owner/project".into(),
-            name: "build".into(),
-            labels: String::new(),
-            pid: None,
-            ..Default::default()
-        };
-        runner.counts.insert(
-            "history".into(),
-            LogCount {
-                jobs: 1,
-                ..Default::default()
-            },
-        );
-        save(&dir, &runner).unwrap();
-        let outside = base.join("keep");
-        fs::create_dir(&outside).unwrap();
-        fs::write(outside.join("data"), "preserve").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, path.join("link")).unwrap();
-        let usage = measure(&dir, &path).unwrap();
-        assert_eq!(
-            (usage.builds, usage.checkout, usage.tools, usage.logs),
-            (5, 3, 4, 2)
-        );
-        let idle = |_: &Path, _: &Runner| Ok(());
-        let offline = |_: &Runner, _| status("offline", false);
-        fs::write(dir.join(".service"), "invalid").unwrap();
-        assert!(clean_checked(&dir, 42, false, offline, stopped).is_err());
-        fs::remove_file(dir.join(".service")).unwrap();
-        let held = lifecycle_lock(42).unwrap();
-        assert!(clean_checked(&dir, 42, false, offline, idle).is_err());
-        drop(held);
-        assert_eq!(effective(42).unwrap(), Policy::Retain);
-        write_json(&policy_path(None).unwrap(), &Policy::AfterJobs).unwrap();
-        assert_eq!(effective(42).unwrap(), Policy::AfterJobs);
-        write_json(&policy_path(Some(42)).unwrap(), &Policy::Retain).unwrap();
-        clean_checked(&dir, 42, true, offline, idle).unwrap();
-        assert!(path.exists());
-        fs::remove_file(policy_path(Some(42)).unwrap()).unwrap();
-        for automatic in [false, true] {
-            assert!(
-                clean_checked(&dir, 42, automatic, |_, _| status("offline", true), idle).is_err()
-            );
-            assert!(
-                clean_checked(&dir, 42, automatic, |_, _| status("online", false), idle).is_err()
-            );
-            assert!(
-                clean_checked(&dir, 42, automatic, |_, _| Err("network".into()), idle).is_err()
-            );
-            assert!(
-                clean_checked(&dir, 42, automatic, offline, |_, _| Err("worker".into())).is_err()
-            );
-            let started = std::cell::Cell::new(false);
-            assert!(clean_checked(
-                &dir,
-                42,
-                automatic,
-                |_, _| {
-                    started.set(true);
-                    status("offline", false)
-                },
-                |_, _| if started.get() {
-                    Err("worker started".into())
-                } else {
-                    Ok(())
-                }
-            )
-            .is_err());
-            assert!(clean_checked(
-                &dir,
-                42,
-                automatic,
-                |_, _| {
-                    config("_work", 43);
-                    status("offline", false)
-                },
-                idle
-            )
-            .is_err());
-            config("../unsafe", 42);
-            assert!(clean_checked(&dir, 42, automatic, offline, idle).is_err());
-            config("_work", 42);
-            assert!(path.join("project/source").exists());
-        }
-        clean_checked(&dir, 42, true, offline, idle).unwrap();
-        assert!(!path.exists());
-        fs::create_dir(&path).unwrap();
-        fs::write(path.join("new"), "local edit").unwrap();
-        clean_checked(&dir, 42, true, offline, idle).unwrap();
-        assert!(path.join("new").exists());
-        clean_checked(&dir, 42, false, offline, idle).unwrap();
-        assert!(!path.exists());
-        assert!(
-            dir.join("_work/_tool/node").exists()
-                && dir.join(OUTPUT).exists()
-                && dir.join(".runner").exists()
-        );
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&outside, &path).unwrap();
-            assert!(clean_checked(&dir, 42, false, offline, idle).is_err());
-        }
-        assert!(outside.join("data").exists());
-        TEST_ROOT.with(|r| *r.borrow_mut() = None);
-        fs::remove_dir_all(base).unwrap();
-    }
-}
+mod tests;

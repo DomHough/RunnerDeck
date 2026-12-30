@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs,
-    io::{Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -15,7 +15,7 @@ const TAIL: u64 = 512 * 1024;
 const KEEP_LINES: usize = 400;
 
 /// Where a job is on GitHub.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, Hash)]
 pub struct Link {
     pub url: String,
     pub workflow: String,
@@ -353,7 +353,11 @@ fn seconds(text: &str) -> Option<i64> {
 pub fn github_output(repo: &str, link: &Link, from: &str, to: Option<&str>) -> Result<String> {
     repo_parts(repo)?;
     let id = link.job_id().ok_or("Invalid job address")?;
-    Ok(between(&github::job_log(repo, id)?, from, to))
+    between(
+        BufReader::with_capacity(65536, github::job_log(repo, id)?),
+        from,
+        to,
+    )
 }
 /// The same from the log the runner keeps on this computer while the job runs.
 pub fn local_output(dir: &Path, from: &str, to: Option<&str>) -> Result<String> {
@@ -367,9 +371,7 @@ pub fn local_output(dir: &Path, from: &str, to: Option<&str>) -> Result<String> 
     let length = file.metadata().map_err(err)?.len();
     file.seek(SeekFrom::Start(length.saturating_sub(TAIL)))
         .map_err(err)?;
-    let mut bytes = Vec::new();
-    file.take(TAIL).read_to_end(&mut bytes).map_err(err)?;
-    Ok(between(&String::from_utf8_lossy(&bytes), from, to))
+    between(BufReader::new(file.take(TAIL)), from, to)
 }
 /// Each step writes its own `{timeline}_{record}_{page}.log`, and the job writes one with all of them.
 /// The job's is the one that began first, since finished steps are deleted.
@@ -409,48 +411,102 @@ fn stamp(line: &str) -> Option<(&str, &str)> {
     }
     Some(line.split_once(' ').unwrap_or((line, "")))
 }
-fn between(log: &str, from: &str, to: Option<&str>) -> String {
-    let second = |text: &str| text.get(..19).unwrap_or_default().to_owned();
+/// Bound both line count and total bytes, including for progress spinners and
+/// build tools that print an entire artifact on one line.
+#[derive(Default)]
+struct OutputTail {
+    lines: VecDeque<String>,
+    bytes: usize,
+    dropped: bool,
+}
+impl OutputTail {
+    fn push(&mut self, mut text: String) {
+        const LIMIT: usize = TAIL as usize;
+        if text.len() >= LIMIT {
+            text.truncate(text.floor_char_boundary(LIMIT - 4));
+            text.push('…');
+        }
+        self.bytes += text.len() + 1;
+        self.lines.push_back(text);
+        while self.lines.len() > KEEP_LINES || self.bytes > LIMIT {
+            self.bytes -= self.lines.pop_front().unwrap().len() + 1;
+            self.dropped = true;
+        }
+    }
+}
+
+fn between(mut log: impl BufRead, from: &str, to: Option<&str>) -> Result<String> {
+    fn second(text: &str) -> &str {
+        text.get(..19).unwrap_or_default()
+    }
     let (from, to) = (second(from), to.map(second));
-    let mut lines: Vec<String> = Vec::new();
+    let mut lines = OutputTail::default();
+    // A new step may start in the same second. Keep the tail through the
+    // last error separately until another error confirms the intervening lines.
+    let mut after_error: Option<OutputTail> = None;
     let mut inside = false;
-    let mut last_error = None;
-    for line in log.lines() {
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        let n = log
+            .by_ref()
+            .take(TAIL)
+            .read_until(b'\n', &mut bytes)
+            .map_err(err)?;
+        if n == 0 {
+            break;
+        }
+        let clipped = n as u64 == TAIL && !bytes.ends_with(b"\n");
+        if clipped {
+            log.skip_until(b'\n').map_err(err)?;
+        }
+        let line = String::from_utf8_lossy(&bytes);
         // A message can span lines. Only its first has a time.
-        let text = match stamp(line) {
+        let text = match stamp(&line) {
             Some((at, text)) => {
                 let at = second(at);
-                inside = at >= from && to.as_ref().is_none_or(|to| at <= *to);
+                inside = at >= from && to.is_none_or(|to| at <= to);
                 if at == from && text.starts_with("##[group]Run ") {
-                    // The step before can end in the same second. This is where this one begins.
-                    lines.clear();
+                    lines = OutputTail::default();
+                    after_error = None;
                 }
                 text
             }
-            None => line,
+            None => &line,
         };
         if !inside {
             continue;
         }
-        if let Some(text) = readable(text) {
-            if text.starts_with("Error: ") {
-                last_error = Some(lines.len());
+        let Some(mut text) = readable(text) else {
+            continue;
+        };
+        if clipped {
+            text.push('…');
+        }
+        if to.is_some() && text.starts_with("Error: ") {
+            if let Some(pending) = after_error.take() {
+                if pending.dropped {
+                    lines = OutputTail::default();
+                }
+                for line in pending.lines {
+                    lines.push(line);
+                }
             }
             lines.push(text);
+            after_error = Some(OutputTail::default());
+        } else {
+            after_error.as_mut().unwrap_or(&mut lines).push(text);
         }
     }
-    // The next step can begin in the same second. A failed step ends with its error.
-    if let (Some(_), Some(error)) = (&to, last_error) {
-        lines.truncate(error + 1);
-    }
-    let extra = lines.len().saturating_sub(KEEP_LINES);
-    lines.drain(..extra);
-    lines.join("\n")
+    Ok(lines.lines.make_contiguous().join("\n"))
 }
 /// Drops colour codes and turns the runner's `##[error]` style markers into words.
 fn readable(line: &str) -> Option<String> {
-    let mut text = String::with_capacity(line.len());
     let mut rest = line.trim_end();
+    if !rest.contains(['\u{1b}', '\r']) && !rest.starts_with("##[") {
+        return Some(rest.to_owned());
+    }
+    let mut text = String::with_capacity(rest.len());
     while let Some((before, after)) = rest.split_once('\u{1b}') {
         text.push_str(before);
         rest = match after.strip_prefix('[') {
@@ -517,11 +573,57 @@ mod tests {
     #[test]
     fn cuts_one_step_out_of_the_log() {
         assert_eq!(
-            between(LOG, "2026-12-29T08:04:31Z", Some("2026-12-29T08:04:42Z")),
+            between(LOG.as_bytes(), "2026-12-29T08:04:31Z", Some("2026-12-29T08:04:42Z")).unwrap(),
             "Run npm test\nnpm test\n100%\nexpected 1\n  received 2\nError: Process completed with exit code 1."
         );
-        assert_eq!(between(LOG, "2026-12-29T08:04:50Z", None), "later");
-        assert_eq!(between(LOG, "2026-12-29T09:00:00Z", None), "");
+        assert_eq!(
+            between(LOG.as_bytes(), "2026-12-29T08:04:50Z", None).unwrap(),
+            "later"
+        );
+        assert_eq!(
+            between(LOG.as_bytes(), "2026-12-29T09:00:00Z", None).unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn step_tail_keeps_the_last_error_across_large_cleanup_sections() {
+        let start = "2026-12-29T08:04:31Z";
+        let mut input = b"2026-12-29T08:04:31.000Z ##[error]previous\n".to_vec();
+        input.extend_from_slice(b"2026-12-29T08:04:31.001Z ##[group]Run next\noutput\n");
+        assert_eq!(
+            between(&input[..], start, Some(start)).unwrap(),
+            "Run next\noutput"
+        );
+        input.extend_from_slice(b"##[error]first\n");
+        input.extend_from_slice(&b"body\n".repeat(KEEP_LINES + 1));
+        input.extend_from_slice(b"##[error]last\n");
+        input.extend_from_slice(&b"cleanup\n".repeat(KEEP_LINES + 1));
+        let result = between(BufReader::with_capacity(7, &input[..]), start, Some(start)).unwrap();
+        assert_eq!(result.lines().count(), KEEP_LINES);
+        assert!(result.ends_with("body\nError: last"));
+        assert!(!result.contains("first"));
+        assert!(!result.contains("cleanup"));
+        assert_eq!(
+            between(&input[..], start, None).unwrap().lines().last(),
+            Some("cleanup")
+        );
+    }
+
+    #[test]
+    fn step_tail_bounds_long_lines_and_resumes_at_the_next_line() {
+        let mut input = b"2026-12-29T08:04:31.000Z ".to_vec();
+        input.extend_from_slice("€".repeat(TAIL as usize).as_bytes());
+        input.extend_from_slice(b"unwanted\nnext\n");
+        let result = between(&input[..], "2026-12-29T08:04:31Z", None).unwrap();
+        assert!(result.len() <= TAIL as usize);
+        assert!(result.ends_with("…\nnext"));
+        assert!(!result.contains("unwanted"));
+        let mut input = b"2026-12-29T08:04:31.000Z first\n".to_vec();
+        input.extend_from_slice(&[0xff; 300_000]);
+        let result = between(&input[..], "2026-12-29T08:04:31Z", None).unwrap();
+        assert!(result.len() <= TAIL as usize);
+        assert!(result.ends_with('…'));
     }
 
     #[test]
