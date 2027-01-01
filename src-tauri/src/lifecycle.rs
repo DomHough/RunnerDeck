@@ -81,7 +81,11 @@ fn track_child(
 }
 pub(super) fn stop(dir: &Path, runner: &mut Runner) -> Result<()> {
     let expected = identity(dir, runner)?;
-    if service_running(dir) || (cfg!(windows) && dir.join(".service").is_file()) {
+    #[cfg(target_os = "macos")]
+    let should_stop = !platform::service_stopped(dir)?;
+    #[cfg(not(target_os = "macos"))]
+    let should_stop = service_running(dir) || (cfg!(windows) && dir.join(".service").is_file());
+    if should_stop {
         #[cfg(windows)]
         let _ = platform::sync_windows_service_events(dir);
         platform::service_action(dir, "stop")?;

@@ -4,6 +4,7 @@ const WORDS: Record<RunnerState, string> = {
   idle: "Waiting for jobs",
   working: "Running",
   stopped: "Stopped",
+  disconnected: "Disconnected",
   unregistered: "Setup incomplete",
 };
 function Glyph({ state }: { state: RunnerState }) {
@@ -40,7 +41,7 @@ function Glyph({ state }: { state: RunnerState }) {
           />
         </>
       )}
-      {state === "stopped" && (
+      {(state === "stopped" || state === "disconnected") && (
         <circle
           cx={7}
           cy={7}

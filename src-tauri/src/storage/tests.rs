@@ -333,3 +333,57 @@ fn cleanup_safety_and_scope() {
     TEST_ROOT.with(|r| *r.borrow_mut() = None);
     fs::remove_dir_all(base).unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "loads a temporary launch agent in the current Mac login session"]
+fn recover_exited_launch_agent() {
+    let (base, dir, _) = scenario(Policy::Retain);
+    let label = format!("actions.runner.test-{}", generation());
+    let plist = dir.join(format!("{label}.plist"));
+    let script = dir.join("runsvc.sh");
+    fs::write(&script, "#!/bin/sh\ntouch \"$0.started\"\n").unwrap();
+    platform::restrict(&script, 0o700).unwrap();
+    fs::write(dir.join(".service"), plist.to_str().unwrap()).unwrap();
+    fs::write(
+        &plist,
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>{label}</string>
+<key>ProgramArguments</key><array><string>{}</string></array>
+</dict></plist>"#,
+            script.display()
+        ),
+    )
+    .unwrap();
+    let expected = identity(&dir, &load(&dir).unwrap()).unwrap();
+    let recover = || recover_service(&dir, &expected, &label);
+    assert!(recover().is_err());
+    checked(
+        command("launchctl").arg("load").arg(&plist),
+        "Load test agent",
+    )
+    .unwrap();
+    let result = recover();
+    let marker = dir.join("runsvc.sh.started");
+    for _ in 0..100 {
+        if marker.exists() || result.is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    checked(
+        command("launchctl").arg("unload").arg(&plist),
+        "Unload test agent",
+    )
+    .unwrap();
+    let started = marker.exists();
+    // A second process observes the cooldown, even though launchd is now unloaded.
+    let cooling_down = recover().is_ok();
+    fs::remove_file(storage_dir().unwrap().join("recovery-42.json")).unwrap();
+    let stopped = recover().is_err();
+    fs::remove_dir_all(base).unwrap();
+    result.unwrap();
+    assert!(started && cooling_down && stopped);
+}

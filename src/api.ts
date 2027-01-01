@@ -44,6 +44,7 @@ export type Runner = {
   path: string;
   service: boolean;
   running: boolean;
+  disconnected?: boolean;
   jobs: number;
   current_job: string | null;
   current_started: string | null;
@@ -126,7 +127,8 @@ export type Requirement = {
   known: boolean;
 };
 export type Platform = "macos" | "windows" | "linux";
-export type RunnerState = "idle" | "working" | "stopped" | "unregistered";
+export type RunnerState =
+  "idle" | "working" | "disconnected" | "stopped" | "unregistered";
 
 export const message = (error: unknown) =>
   typeof error === "string"
@@ -141,11 +143,13 @@ export const message = (error: unknown) =>
 export const stateOf = (runner: Runner): RunnerState =>
   !runner.registered
     ? "unregistered"
-    : !runner.running
-      ? "stopped"
-      : runner.current_job
-        ? "working"
-        : "idle";
+    : runner.disconnected
+      ? "disconnected"
+      : !runner.running
+        ? "stopped"
+        : runner.current_job
+          ? "working"
+          : "idle";
 
 export const labelsOf = (runner: Runner) => splitLabels(runner.labels);
 export const splitLabels = (text: string) =>

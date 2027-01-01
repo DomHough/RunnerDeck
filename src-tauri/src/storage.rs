@@ -301,6 +301,10 @@ pub(super) fn stopped(dir: &Path, runner: &Runner) -> Result<()> {
     if foreground_running(dir, runner) || !platform::service_stopped(dir)? {
         return Err("Wait for all jobs to finish and stop the runner first.".into());
     }
+    no_runner_processes(dir, runner)
+}
+
+fn no_runner_processes(dir: &Path, runner: &Runner) -> Result<()> {
     // A detached worker can outlive its listener. Don't rely on the saved PID.
     let mut system = System::new();
     if system.refresh_processes_specifics(
@@ -484,31 +488,73 @@ pub async fn clean_workspace(id: String, expected: String) -> Result<()> {
 fn children(path: &Path) -> Vec<PathBuf> {
     directories(path, &mut Vec::new()).unwrap_or_default()
 }
+#[cfg(target_os = "macos")]
+fn recover_service(dir: &Path, expected: &str, label: &str) -> Result<()> {
+    let slot = entry(dir)?;
+    let _guard = slot.operation.try_lock().map_err(err)?;
+    let _lease = installation_lock(dir)?;
+    let agent = target(dir, expected)?;
+    let _exclusive = lifecycle_lock(agent)?;
+    let runner = verify(dir, expected)?;
+    // Both the desktop scheduler and the login agent hold the same lifecycle
+    // lock, so even simultaneous checks respect the last successful restart.
+    let marker = storage_dir()?.join(format!("recovery-{agent}.json"));
+    let now = seconds(SystemTime::now());
+    if marker.try_exists().map_err(err)? {
+        let (last_identity, last): (String, u64) = read_json(&marker)?;
+        if last_identity == expected && now >= last && now - last < 600 {
+            return Ok(());
+        }
+    }
+    no_runner_processes(dir, &runner)?;
+    platform::start_exited(dir, label)?;
+    write_json(&marker, &(expected, now))
+}
+
 pub fn schedule() {
     thread::spawn(|| loop {
         thread::sleep(Duration::from_secs(60));
-        let Ok(base) = root() else { continue };
-        for dir in children(&base)
-            .iter()
-            .flat_map(|o| children(o))
-            .flat_map(|r| children(&r))
-        {
-            let Ok(runner) = load(&dir) else { continue };
-            let Ok(agent) = registration_id(&dir, &runner) else {
-                continue;
-            };
-            if matches!(effective(agent), Ok(Policy::Retain) | Err(_))
-                || foreground_running(&dir, &runner)
-                || service_running(&dir)
-            {
-                continue;
-            }
-            if let Err(e) = clean(&dir, &format!("{}:{agent}", runner.generation), true) {
-                let _ = record(agent, &e);
-                eprintln!("Storage cleanup deferred for {}: {e}", runner.name);
-            }
-        }
+        scheduled_pass(false);
     });
+}
+
+pub(super) fn scheduled_pass(recovery_only: bool) {
+    let Ok(base) = root() else { return };
+    #[cfg(target_os = "macos")]
+    let mut services = platform::ServiceSnapshot::default();
+    for dir in children(&base)
+        .iter()
+        .flat_map(|o| children(o))
+        .flat_map(|r| children(&r))
+    {
+        let Ok(runner) = load(&dir) else { continue };
+        let Ok(agent) = registration_id(&dir, &runner) else {
+            continue;
+        };
+        let expected = format!("{}:{agent}", runner.generation);
+        #[cfg(target_os = "macos")]
+        if let Some(state) = services.state(&dir) {
+            if state == platform::Agent::Exited {
+                if let Some(label) = platform::service_label(&dir) {
+                    if let Err(e) = recover_service(&dir, &expected, &label) {
+                        eprintln!("Recovery deferred for {label}: {e}");
+                    }
+                }
+            }
+            continue;
+        }
+        if recovery_only
+            || matches!(effective(agent), Ok(Policy::Retain) | Err(_))
+            || foreground_running(&dir, &runner)
+            || service_running(&dir)
+        {
+            continue;
+        }
+        if let Err(e) = clean(&dir, &expected, true) {
+            let _ = record(agent, &e);
+            eprintln!("Storage cleanup deferred for {}: {e}", runner.name);
+        }
+    }
 }
 
 #[cfg(test)]

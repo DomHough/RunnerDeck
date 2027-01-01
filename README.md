@@ -153,6 +153,10 @@ All required labels must match one runner. Review suggestions before confirming 
 
 ### Runner output
 
+On macOS, **Disconnected** means the service is still loaded but its process exited. While open, RunnerDeck checks about once a minute and asks macOS to start the service again if no local listener or worker remains. After a restart it waits ten minutes before retrying that service. Choose **Start** to retry immediately or **Stop** to unload it and cancel retries. This check leaves foreground runners, unloaded services and live processes alone. If the service keeps exiting, check **Runner output** and confirm the registration still exists on GitHub.
+
+Enable **Settings → Recover runners when RunnerDeck is closed** to keep checking while logged in, including after quitting the app. This installs a per-user LaunchAgent at `~/Library/LaunchAgents/dev.runnerdeck.app.recovery.plist` and a private copy of the executable under `~/Library/Application Support/dev.runnerdeck.app/runnerdeck-recovery`. It runs only the service check, without opening a window or running workspace cleanup. The app and helper share the ten-minute cooldown. Switch it off to unload the agent and remove both files. Toggle it off and on after updating to refresh the helper. The executable also accepts `--enable-recovery` and `--disable-recovery`.
+
 The terminal loads when you open **Runner output**. It keeps 2,000 lines of scrollback and reads at most 64 KiB from each of the four most recently modified sources per request. Use **Older sources** to page through earlier files and **Back to live** to resume. On Windows services, **Import events** requests recent service events separately. RunnerDeck rotates its own logs at the next start after they reach 16 MiB and keeps one previous copy. Logs can exceed that threshold during a long run.
 
 ## Performance

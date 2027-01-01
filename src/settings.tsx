@@ -1,5 +1,6 @@
+import { useEffect, useState } from "react";
 import { CleanupPolicy } from "./storage";
-import { PLATFORM, type Platform, type Release } from "./api";
+import { invoke, message, PLATFORM, type Platform, type Release } from "./api";
 import type { ThemeChoice } from "./theme";
 import { Button, Segmented, Switch } from "./ui";
 
@@ -39,6 +40,51 @@ function updateWords(updates: Updates, version: string) {
   if (error) return [have, error];
   if (release === null) return [have, "No releases on this channel yet."];
   return [have, release ? "You have the latest version." : ""];
+}
+
+function BackgroundRecovery() {
+  const [enabled, setEnabled] = useState<boolean>();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let current = true;
+    void invoke<boolean>("background_recovery", { enabled: null })
+      .then((value) => {
+        if (current) setEnabled(value);
+      })
+      .catch((e) => {
+        if (current) setError(message(e));
+      });
+    return () => {
+      current = false;
+    };
+  }, []);
+  async function change(next: boolean) {
+    setSaving(true);
+    setError("");
+    try {
+      setEnabled(
+        await invoke<boolean>("background_recovery", { enabled: next }),
+      );
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <section>
+      <h2 className="heading">Runner services</h2>
+      <Switch
+        label="Recover runners when RunnerDeck is closed"
+        hint="A macOS login agent checks every minute while you’re logged in. It restarts services that exited and leaves stopped runners alone."
+        checked={enabled === true}
+        disabled={enabled === undefined || saving}
+        onChange={change}
+      />
+      {error && <p role="alert">{error}</p>}
+    </section>
+  );
 }
 
 export function Settings({
@@ -105,6 +151,7 @@ export function Settings({
             </Button>
           </div>
         </section>
+        {platform === "macos" && <BackgroundRecovery />}
         <section>
           <h2 className="heading">Updates</h2>
           <div className="stack" style={{ gap: 24 }}>
