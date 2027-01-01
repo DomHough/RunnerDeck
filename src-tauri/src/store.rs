@@ -144,6 +144,19 @@ fn view_with_status(
         save(dir, &runner)?;
     }
     let service = dir.join(".service").is_file();
+    #[cfg(target_os = "macos")]
+    let (running, disconnected) = if service {
+        let state = services.state(dir);
+        (
+            state == Some(platform::Agent::Running),
+            state == Some(platform::Agent::Exited),
+        )
+    } else {
+        (foreground_running(dir, &runner), false)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let disconnected = false;
+    #[cfg(not(target_os = "macos"))]
     let running = if service {
         services.running(dir)
     } else {
@@ -160,6 +173,7 @@ fn view_with_status(
         path: dir.to_string_lossy().into_owned(),
         service,
         running,
+        disconnected,
         jobs,
         current_started: history.started.filter(|_| running),
         current_link: history.link.filter(|_| running),

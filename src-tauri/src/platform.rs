@@ -208,12 +208,14 @@ pub fn open_url(url: &str) -> Result<()> {
 
 /// One service-manager listing per scope per dashboard refresh. Mutations
 /// always query the service directly.
+#[cfg(not(target_os = "macos"))]
 #[derive(Default)]
 pub(crate) struct ServiceSnapshot {
     #[cfg(unix)]
     scopes: std::collections::BTreeMap<bool, Option<std::collections::BTreeSet<String>>>,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl ServiceSnapshot {
     #[cfg(windows)]
     pub(crate) fn running(&mut self, dir: &Path) -> bool {
@@ -227,8 +229,6 @@ impl ServiceSnapshot {
         };
         let user = cfg!(target_os = "linux") && dir.join(".runnerdeck-user-service").is_file();
         let active = self.scopes.entry(user).or_insert_with(|| {
-            #[cfg(target_os = "macos")]
-            let listing = checked(command("launchctl").arg("list"), "List launch agents").ok()?;
             #[cfg(target_os = "linux")]
             let listing = {
                 let mut cmd = command("systemctl");
@@ -253,8 +253,6 @@ impl ServiceSnapshot {
                 listing
                     .lines()
                     .filter_map(|s| {
-                        #[cfg(target_os = "macos")]
-                        let name = s.split_whitespace().last()?;
                         #[cfg(target_os = "linux")]
                         let name = s.split_whitespace().next()?;
                         name.starts_with("actions.runner.").then(|| name.to_owned())

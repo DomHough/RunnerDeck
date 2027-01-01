@@ -73,6 +73,10 @@ beforeEach(() => {
         return warning;
       case "workflow_sources":
         return { branch: "main", sha: "123", files: {}, warnings: [] };
+      case "background_recovery":
+        return false;
+      case "platform_name":
+        return "macos";
       case "machine_labels":
         return [];
       case "job_queue":
@@ -645,4 +649,38 @@ it("does not restart output polling for identical jobs or redownload completed s
   } finally {
     hidden.mockRestore();
   }
+});
+
+it.each(["Start", "Stop"])(
+  "allows %s for a disconnected service",
+  async (action) => {
+    runners = [
+      { ...runner, service: true, running: false, disconnected: true },
+    ];
+    render(<App />);
+    await tick();
+    expect(screen.getAllByText("Disconnected").length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: action }));
+    await tick();
+    expect(call).toHaveBeenCalledWith(
+      "runner_action",
+      expect.objectContaining({ action: action.toLowerCase() }),
+    );
+  },
+);
+
+it("opts into recovery after quitting from macOS settings", async () => {
+  render(<App />);
+  await tick();
+  fireEvent.click(screen.getByLabelText("Settings"));
+  await tick();
+  const toggle = screen.getByRole("switch", {
+    name: "Recover runners when RunnerDeck is closed",
+  });
+  expect(toggle.getAttribute("aria-checked")).toBe("false");
+  call.mockResolvedValueOnce(true);
+  fireEvent.click(toggle);
+  await tick();
+  expect(call).toHaveBeenCalledWith("background_recovery", { enabled: true });
+  expect(toggle.getAttribute("aria-checked")).toBe("true");
 });

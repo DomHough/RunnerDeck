@@ -620,7 +620,7 @@ export function App() {
               busy={busy.has(runner.id)}
               action={busy.get(runner.id) ?? ""}
               notice={notice}
-              onToggle={() => toggle(runner)}
+              onToggle={(action) => void act(runner, action)}
               onMode={(service) => setMode(runner, service)}
               onRemove={() => askRemove(runner)}
               onDuplicate={() => duplicate(runner)}

@@ -12,6 +12,8 @@ mod labels;
 mod lifecycle;
 mod logs;
 mod preflight;
+#[cfg(target_os = "macos")]
+mod recovery;
 mod registration;
 mod storage;
 mod store;
@@ -89,6 +91,7 @@ struct RunnerView {
     path: String,
     service: bool,
     running: bool,
+    disconnected: bool,
     jobs: u64,
     current_job: Option<String>,
     current_started: Option<String>,
@@ -460,12 +463,16 @@ fn platform_name() -> String {
     env::consts::OS.into()
 }
 fn main() {
+    #[cfg(target_os = "macos")]
+    recovery::handle_cli();
     storage::completion::handle_cli();
     storage::schedule();
     forget_downloads();
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
+            #[cfg(target_os = "macos")]
+            recovery::background_recovery,
             snapshot,
             performance::performance_snapshot,
             performance::performance_history,

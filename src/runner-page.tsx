@@ -45,7 +45,7 @@ export function RunnerPage({
   /** What is changing on this runner. */
   action: string;
   notice: React.ReactNode;
-  onToggle: () => void;
+  onToggle: (action: "start" | "stop") => void;
   onMode: (service: boolean) => void;
   onRemove: () => void;
   onDuplicate: () => void;
@@ -120,29 +120,35 @@ export function RunnerPage({
               Duplicate
             </Button>
           )}
-          {state === "stopped" && (
+          {(state === "stopped" || state === "disconnected") && (
             <Button
               variant="primary"
               icon="play"
               busy={action === "start"}
               disabled={busy}
-              onClick={onToggle}
+              onClick={() => onToggle("start")}
             >
               Start
             </Button>
           )}
-          {runner.running && (
+          {(runner.running || state === "disconnected") && (
             <Button
               icon="stop"
               busy={action === "stop"}
               disabled={busy}
-              onClick={onToggle}
+              onClick={() => onToggle("stop")}
             >
               Stop
             </Button>
           )}
         </div>
       </header>
+      {state === "disconnected" && (
+        <p role="status">
+          The service exited. RunnerDeck will retry automatically. Choose Stop
+          to prevent retries.
+        </p>
+      )}
       {state === "unregistered" ? (
         <Banner
           title="This runner was never registered with GitHub"
