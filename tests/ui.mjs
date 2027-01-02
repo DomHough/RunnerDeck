@@ -198,22 +198,53 @@ try {
               hooks: { configured: 1, restart: ["build"], warnings: [] },
             };
           case "performance_snapshot":
-            return {
-              cores: 8,
-              cpu: 87.4,
-              memory: 12 * 2 ** 30,
-              total: 16 * 2 ** 30,
-              swap: 2 ** 30,
-              workers: [
-                { id: runner.id, seconds: 75 },
-                { id: null, seconds: 100 },
-              ],
-            };
+            return [
+              {
+                at: Date.now(),
+                cores: 8,
+                cpu: 87.4,
+                memory: 12 * 2 ** 30,
+                total: 16 * 2 ** 30,
+                swap: 2 ** 30,
+                workers: [
+                  {
+                    id: runner.id,
+                    seconds: 75,
+                    pid: 42,
+                    step: "Compile debug tests",
+                    started: 1,
+                    cpu: 187,
+                    memory: 400 * 2 ** 20,
+                    processes: 5,
+                  },
+                  {
+                    id: null,
+                    seconds: 100,
+                    pid: 43,
+                    step: "Check formatting",
+                    started: 2,
+                    cpu: 52,
+                    memory: 2 ** 30,
+                    processes: 2,
+                  },
+                ],
+              },
+            ];
+          case "worker_usage":
+            return Array.from({ length: 1351 }, (_, i) => ({
+              at: 1700000000000 + i * 3000,
+              step: i < 900 ? "Build workspace" : "Run unit tests",
+              cpu: 128 + 50 * Math.sin(i / 90) + 18 * Math.cos(i / 12),
+              memory: Math.round(
+                (450 + 100 * Math.sin(i / 180) + i / 5) * 2 ** 20,
+              ),
+            }));
           case "performance_history":
             return [
               {
                 id: runner.id,
                 start: 1700000000,
+                trace: { pid: 99, started: 1700000000 },
                 seconds: 4050,
                 outcome: "Failed",
               },
@@ -430,14 +461,45 @@ try {
   );
   await btn("Performance").click();
   await text("87%").waitFor();
-  await p.getByLabel("Build profile").selectOption("balanced");
-  await p.getByText(/Up to two jobs/).waitFor();
+  await text("187%").waitFor();
+  await text("400 MiB").waitFor();
+  const hostChart = p.locator(".perf > .perf-cards .cpu svg");
+  await hostChart.focus();
+  const tooltip = p.getByRole("tooltip");
+  await tooltip.getByText("Compile debug tests").waitFor();
+  await tooltip.getByText("Check formatting").waitFor();
+  await hostChart.press("Escape");
+  await tooltip.waitFor({ state: "hidden" });
+  await btn("Charts for a/b/build, PID 42").click();
+  await btn("Charts for Unmapped worker, PID 43").click();
+  assert.equal(await p.locator(".workers svg").count(), 4);
+  await p.getByRole("button", { name: /Balanced/ }).click();
+  await p.getByRole("button", { name: /Balanced/, pressed: true }).waitFor();
   await checkRunLink();
   await text("feature/queue").waitFor();
   await btn("Do next on beta").click();
   await text("1. beta").waitFor();
   await btn("Do next on alpha").waitFor();
+  await text("Manual tuning guide").click();
   await text("1h 7m").waitFor();
+  await btn("Recorded charts for a/b/build, PID 99").click();
+  const saved = p
+    .locator("tbody")
+    .filter({ has: btn("Recorded charts for a/b/build, PID 99") });
+  await saved.getByText("01:07:30").first().waitFor();
+  const memoryPlot = saved.locator(".memory svg");
+  await memoryPlot.hover();
+  await tooltip.getByText("Build workspace").waitFor();
+  assert.equal(await saved.locator(".sample-marker").count(), 2);
+  await memoryPlot.focus();
+  await memoryPlot.press("End");
+  await tooltip.getByText("Run unit tests").waitFor();
+  await memoryPlot.press("Home");
+  await tooltip.getByText("146.00%").waitFor();
+  await tooltip.getByText("450.00 MiB").waitFor();
+  await memoryPlot.press("Escape");
+  await saved.getByRole("button", { name: "10 min" }).click();
+  await saved.getByRole("slider").waitFor();
   await text("CARGO_BUILD_JOBS=2").waitFor();
   await p.getByLabel("Machine", { exact: false }).selectOption("dedicated");
   await text("CARGO_BUILD_JOBS=3").waitFor();
@@ -461,7 +523,8 @@ try {
   await text("1. beta").waitFor();
   await btn("Performance").click();
   await text("1. beta").waitFor();
-  assert.equal(await p.getByLabel("Build profile").inputValue(), "balanced");
+  await p.getByRole("button", { name: /Balanced/, pressed: true }).waitFor();
+  await text("Manual tuning guide").click();
   assert.equal(await p.getByLabel("Job target").inputValue(), "2");
   assert.equal(await p.getByLabel("Machine").inputValue(), "dedicated");
   await btn("New runner").click();

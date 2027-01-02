@@ -3,29 +3,22 @@
 }
 .perf-cards {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
 }
-.perf-cards > div,
+.usage-chart,
 .perf-plan {
   background: var(--field);
   border: 1px solid var(--line);
   border-radius: 9px;
   padding: 14px;
 }
-.perf-cards > div,
+.usage-chart,
 .perf small,
 .perf th {
   color: var(--ink-soft);
   font-size: 12px;
 }
-.perf-cards strong {
-  display: block;
-  font-size: 23px;
-  color: var(--ink);
-  margin: 7px 0;
-}
-.perf-cards > div:last-child strong,
 .perf [data-outcome="Succeeded"] {
   color: var(--ink);
 }
@@ -67,7 +60,9 @@
 .perf select {
   background: var(--raised);
   color: var(--ink);
-  padding: 4px 8px;
+  padding: 6px 10px;
+  font: inherit;
+  min-height: 32px;
   border: 1px solid var(--edge);
   border-radius: 5px;
 }
@@ -107,11 +102,6 @@
 .perf-controls {
   flex-wrap: wrap;
 }
-@media (max-width: 1080px) {
-  .perf-cards {
-    grid-template-columns: repeat(2, 1fr);
-  }
-}
 .perf-plan details {
   margin-top: 12px;
   overflow-x: auto;
@@ -121,4 +111,302 @@
 }
 .perf-plan td:first-child {
   width: auto;
+}
+.usage-chart {
+  display: grid;
+  grid-template-rows: 1fr auto auto;
+  grid-template-columns: minmax(0, 1fr);
+  margin: 0;
+  --series: light-dark(#1166a9, #76c4ff);
+}
+.usage-chart.memory {
+  --series: light-dark(#7045ba, #c3a2ff);
+}
+.usage-chart figcaption,
+.usage-axis,
+.perf-stats,
+.profiles b {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.usage-chart figcaption span {
+  font-size: 14px;
+  color: var(--ink);
+}
+.usage-chart b {
+  font-size: 21px;
+  color: var(--series);
+}
+.usage-plot {
+  height: 80px;
+  position: relative;
+  margin: 15px 3px 8px 54px;
+  color: var(--series);
+}
+.usage-plot svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.usage-plot small {
+  position: absolute;
+  right: calc(100% + 8px);
+  white-space: nowrap;
+  color: var(--ink-soft);
+  font-size: 11px;
+}
+.usage-plot small:first-child {
+  top: -6px;
+}
+.usage-plot small:last-child {
+  bottom: -6px;
+}
+.usage-axis {
+  margin-left: 54px;
+  font-size: 11px;
+}
+.perf-stats {
+  margin-top: 10px;
+  font-size: 13px;
+  color: var(--ink-soft);
+}
+.perf-stats b {
+  color: var(--ink);
+  margin-left: 4px;
+}
+.perf .workers :is(td, th):not(:first-child) {
+  text-align: right;
+  white-space: nowrap;
+  padding-left: 10px;
+}
+.workers small {
+  display: inline-block;
+  white-space: nowrap;
+}
+.perf-plan {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-soft);
+}
+.perf-plan :is(h3, summary, label) {
+  color: var(--ink);
+}
+.profiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
+  gap: 8px;
+  margin: 14px 0;
+}
+.profiles button {
+  display: grid;
+  gap: 2px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--ink-soft);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 10px;
+  text-align: left;
+  cursor: pointer;
+}
+.profiles b {
+  font-size: 14px;
+  color: var(--ink);
+  margin-bottom: 4px;
+}
+.profiles button:hover {
+  background: var(--hover);
+  border-color: var(--edge);
+}
+.profiles button[aria-pressed="true"] {
+  background: var(--selected);
+  border-color: var(--ink);
+  color: var(--ink);
+}
+.setup-note span {
+  flex: 1 1 270px;
+}
+.perf-controls {
+  margin-top: 12px;
+}
+.perf-controls label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.perf-plan summary {
+  font-weight: 500;
+}
+.perf {
+  container-type: inline-size;
+}
+@container (max-width: 675px) {
+  .profiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container (max-width: 500px) {
+  .perf-cards {
+    grid-template-columns: 1fr;
+  }
+  .perf .workers td:first-child {
+    width: auto;
+  }
+}
+.usage-plot > span {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: fit-content;
+  height: fit-content;
+  padding: 0 6px;
+  color: var(--ink-soft);
+  background: var(--field);
+}
+.profiles .profile-goal {
+  margin-bottom: 6px;
+  color: var(--ink);
+}
+.perf .workers td[colspan="5"] {
+  width: auto;
+  padding: 4px 0 12px;
+  border: 0;
+}
+.worker-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+  color: var(--ink);
+  background: transparent;
+  border: 0;
+  padding: 4px 0;
+  overflow-wrap: anywhere;
+}
+.worker-toggle:hover {
+  text-decoration: underline;
+}
+.worker-toggle > span:first-child {
+  color: var(--ink-soft);
+  font-size: 16px;
+}
+.chart-range {
+  margin-bottom: 10px;
+  font-size: 14px;
+}
+.time-range {
+  display: flex;
+  flex-wrap: wrap;
+  border-radius: 7px;
+  background: var(--field);
+  border: 1px solid var(--line);
+  padding: 3px;
+  gap: 2px;
+}
+.time-range button {
+  color: var(--ink-soft);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  padding: 6px 10px;
+  font: 500 12px var(--font-sans);
+  border-radius: 4px;
+}
+.time-range button:hover {
+  background: var(--hover);
+}
+.time-range button[aria-pressed="true"] {
+  background: var(--selected);
+  color: var(--ink);
+}
+.job-charts {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 5px;
+}
+.job-charts input {
+  width: 100%;
+  margin: 0;
+}
+.perf td[colspan="4"]:first-child {
+  width: auto;
+  padding-right: 0;
+}
+
+@container (max-width: 610px) {
+  .job-charts .usage-chart figcaption {
+    flex-direction: column;
+    gap: 3px;
+    align-items: flex-start;
+  }
+  .job-charts .usage-axis {
+    font-size: 10px;
+    gap: 2px;
+  }
+}
+.usage-plot svg {
+  cursor: crosshair;
+}
+.usage-plot svg:focus-visible {
+  outline: 2px solid var(--edge);
+  outline-offset: 5px;
+}
+.sample-marker {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  background: var(--series);
+  border: 2px solid var(--field);
+  border-radius: 50%;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+}
+.usage-tooltip {
+  pointer-events: none;
+  position: fixed;
+  z-index: 1000;
+  width: 278px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow: hidden;
+  border: 1px solid var(--edge);
+  border-radius: 9px;
+  background: var(--raised);
+  color: var(--ink);
+  padding: 12px 14px;
+  box-shadow: 0 8px 24px #0003;
+  font: 500 13px/1.45 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.usage-tooltip time,
+.usage-bytes,
+.usage-step span {
+  display: block;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+.usage-values {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 6px;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.usage-values b {
+  font-size: 15px;
+}
+.usage-bytes {
+  text-align: right;
+}
+.usage-step {
+  padding-top: 6px;
+  margin-top: 7px;
+  border-top: 1px solid var(--edge);
 }
