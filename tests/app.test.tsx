@@ -686,6 +686,52 @@ it("opts into recovery after quitting from macOS settings", async () => {
   expect(toggle.getAttribute("aria-checked")).toBe("true");
 });
 
+it("offers verified installation and enables the compiler across a repository only on request", async () => {
+  const cache = {
+    dependencies: false,
+    compiler: false,
+    available: false,
+    limit: 10,
+    path: "/cache",
+  };
+  call.mockResolvedValue(cache);
+  render(<BuildCache runner={{ ...runner, running: false }} size={String} />);
+  const details = screen.getByText("Shared build cache").closest("details")!;
+  details.open = true;
+  fireEvent(details, new Event("toggle"));
+  await tick();
+  fireEvent.click(screen.getByLabelText(/Share Rust compiler/));
+  const all = screen.getByLabelText(/Enable compiler caching for all/);
+  expect((all as HTMLInputElement).checked).toBe(false);
+  fireEvent.click(all);
+  call.mockRejectedValueOnce("Stop peer first");
+  fireEvent.click(screen.getByText("Install sccache and enable"));
+  await tick();
+  expect(screen.getByText("Stop peer first")).toBeTruthy();
+  call.mockResolvedValueOnce({
+    ...cache,
+    available: true,
+    compiler: true,
+    configured: 4,
+  });
+  fireEvent.click(screen.getByText("Install sccache and enable"));
+  await tick();
+  expect(call).toHaveBeenLastCalledWith("build_cache", {
+    id: runner.id,
+    expected: runner.identity,
+    request: {
+      action: "save",
+      compiler: true,
+      dependencies: false,
+      repository: true,
+      limit: 10,
+    },
+  });
+  expect(screen.getByText(/enabled for 4 runners/)).toBeTruthy();
+  expect((all as HTMLInputElement).checked).toBe(false);
+  expect(screen.getByText("Save cache settings")).toBeTruthy();
+});
+
 it("opts a stopped runner into shared caching and confirms repository cleanup", async () => {
   const cache = {
     dependencies: false,
