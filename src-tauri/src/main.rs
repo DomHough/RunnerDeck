@@ -485,6 +485,7 @@ fn main() {
             sources::open_workflow,
             storage::completion::completion_hook,
             storage::runner_storage,
+            storage::cache::build_cache,
             storage::storage_policy,
             storage::save_storage_policy,
             storage::clean_workspace,

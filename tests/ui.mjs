@@ -133,6 +133,18 @@ try {
           case "save_storage_policy":
             m.policy = args;
             return;
+          case "build_cache":
+            if (args.request.action === "save") m.cache = args.request;
+            return {
+              dependencies: false,
+              compiler: false,
+              available: true,
+              limit: 10,
+              path: "/cache",
+              bytes: null,
+              stats: null,
+              ...m.cache,
+            };
           case "storage_policy":
             return ["retain", null];
           case "completion_hook":
@@ -241,6 +253,8 @@ try {
   await btn("Storage").click();
   await p.getByText(/Files retained for recovery/).waitFor();
   assert.ok(await btn("Clean workspace").isDisabled());
+  await text("Shared build cache").click();
+  assert.ok(await btn("Save cache settings").isDisabled());
   await btn("Enable hook").click();
   await btn("Disable hook").click();
   await btn("Enable hook").waitFor();
@@ -267,6 +281,13 @@ try {
   });
   await p.getByText(/GitHub offline · No active job/).waitFor();
   await btn("Storage").click();
+  await text("Shared build cache").click();
+  await p.getByLabel("Share Cargo home and npm cache").check();
+  await p.getByLabel(/Share Rust compiler/).check();
+  await btn("Save cache settings").click();
+  await text("Saved. Changes apply on the next start.").waitFor();
+  assert.equal((await model()).cache.compiler, true);
+  assert.equal((await model()).cache.dependencies, true);
   await btn("Clean workspace").click();
   assert.equal((await model()).cleaned, undefined);
   await btn("Permanently delete workspace").click();

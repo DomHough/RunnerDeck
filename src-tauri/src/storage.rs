@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod completion;
 mod evidence;
 use super::*;

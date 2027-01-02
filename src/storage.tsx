@@ -1,3 +1,4 @@
+import { BuildCache } from "./build-cache";
 import { useEffect, useState, useCallback, useRef } from "react";
 import { invoke, type Runner } from "./api";
 import { Button } from "./ui";
@@ -352,6 +353,7 @@ export function Storage({
         </>
       )}
       <CleanupPolicy runner={runner} />
+      <BuildCache key={runner.identity} runner={runner} size={size} />
       <CompletionHook runner={runner} />
       <p className="soft">{status}</p>
       {details?.last_attempt && (
