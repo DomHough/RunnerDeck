@@ -729,3 +729,96 @@ it("opts a stopped runner into shared caching and confirms repository cleanup", 
   await tick();
   expect(call).toHaveBeenCalledWith("build_cache", clear);
 });
+
+it("folds runner groups while keeping repositories and search available", async () => {
+  runners.push({ ...runner, id: "a/c/two", repo: "a/c", name: "two" });
+  render(<App />);
+  await tick();
+  const nav = screen.getByRole("navigation", { name: "Runners" });
+  fireEvent.click(screen.getByText("Collapse all runners"));
+  expect(nav.textContent).toBe("a/ba/c");
+  fireEvent.click(screen.getByLabelText("Expand runners for a/b"));
+  expect(nav.textContent).toContain("one");
+  expect(nav.textContent).not.toContain("two");
+  fireEvent.change(screen.getByPlaceholderText("Find a runner"), {
+    target: { value: "two" },
+  });
+  expect(nav.textContent).toContain("two");
+  fireEvent.change(screen.getByPlaceholderText("Find a runner"), {
+    target: { value: "" },
+  });
+  expect(nav.textContent).not.toContain("two");
+});
+
+it("pages and folds the global and repository queues", async () => {
+  const answer = call.getMockImplementation()!;
+  const held = Array.from({ length: 111 }, (_, i) => ({
+    repo: "a/b",
+    name: `Deploy #${i}`,
+    since: null,
+    place: {},
+    link: {
+      url: `https://github.com/a/b/actions/runs/${i}`,
+      workflow: "",
+      branch: "main",
+    },
+  }));
+  call.mockImplementation(async (command, args) =>
+    command === "job_queue"
+      ? { jobs: [], held, requests: 1, failed: [] }
+      : answer(command, args),
+  );
+  render(<App />);
+  await tick();
+  fireEvent.click(screen.getByText("111 waiting"));
+  for (const title of ["Held by their workflow", "Queue"]) {
+    if (title === "Queue") {
+      fireEvent.click(screen.getByTitle("Open repository page"));
+      await tick();
+    }
+    expect(screen.getByText("1–10 of 111")).toBeTruthy();
+    expect(screen.queryByText("Deploy #10")).toBeNull();
+    fireEvent.click(screen.getByLabelText("Next page of " + title));
+    expect(screen.getByText("Deploy #10")).toBeTruthy();
+    const toggle = screen.getByRole("button", { name: title + " 111" });
+    fireEvent.click(toggle);
+    expect(screen.queryByText("Deploy #10")).toBeNull();
+    fireEvent.click(toggle);
+    expect(screen.getByText("11–20 of 111")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("Previous page of " + title));
+    expect(screen.getByText("Deploy #0")).toBeTruthy();
+  }
+});
+
+it("filters shared local positions by repo, even for identical runner names", async () => {
+  const answer = call.getMockImplementation()!;
+  const tasks = [null, "c/d", "A/B"].map((repo, slot) => ({
+    repo,
+    slot,
+    ticket: "ticket-" + slot,
+    runner: "one",
+    threads: 0,
+    wait: slot,
+  }));
+  call.mockImplementation(async (command, args) => {
+    if (command !== "resource_manager") return answer(command, args);
+    if (args && "next" in args && args.next === "ticket-2")
+      tasks.unshift(...tasks.splice(2, 1));
+    return { tasks: [...tasks], profile: "balanced", history: [] };
+  });
+  render(<App />);
+  await tick();
+  fireEvent.click(screen.getByTitle("Open repository page"));
+  await tick();
+  expect(screen.queryByText("1. one")).toBeNull();
+  expect(screen.queryByText("2. one")).toBeNull();
+  expect(screen.getByText("3. one")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Do next on one" }));
+  await tick();
+  expect(call).toHaveBeenCalledWith("resource_manager", { next: "ticket-2" });
+  expect(screen.getByText("1. one")).toBeTruthy();
+  fireEvent.click(screen.getByText("Queue", { selector: "button.nav span" }));
+  await tick();
+  expect(screen.getByText("3. one")).toBeTruthy();
+  expect(screen.getByText("2. one")).toBeTruthy();
+});

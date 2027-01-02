@@ -29,12 +29,63 @@ impl Profile {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+struct QueueRun {
+    // Keep the GitHub run ID separate from the workflow's display number.
+    #[serde(default)]
+    id: Option<String>,
+    workflow: Option<String>,
+    branch: Option<String>,
+    number: Option<String>,
+}
+
+fn queue_run(get: impl Fn(&str) -> Option<String>) -> Option<QueueRun> {
+    let field = |key: &str| {
+        let raw = get(key)?;
+        let value = raw.trim();
+        if value.is_empty() || value.len() > 1024 || value.chars().any(char::is_control) {
+            return None;
+        }
+        Some(value.to_string())
+    };
+    let workflow = field("GITHUB_WORKFLOW");
+    let positive_integer = |key| {
+        field(key)?
+            .parse::<std::num::NonZeroU64>()
+            .ok()
+            .map(|n| n.to_string())
+    };
+    let number = positive_integer("GITHUB_RUN_NUMBER");
+    let id = positive_integer("GITHUB_RUN_ID");
+    let branch = field("GITHUB_HEAD_REF").or_else(|| {
+        let name = field("GITHUB_REF_NAME")?;
+        Some(if field("GITHUB_REF_TYPE").as_deref() == Some("tag") {
+            format!("Tag {name}")
+        } else {
+            name
+        })
+    });
+    (workflow.is_some() || branch.is_some() || number.is_some()).then_some(QueueRun {
+        id,
+        workflow,
+        branch,
+        number,
+    })
+}
+
 #[derive(Default, Serialize, Deserialize, Clone)]
 struct Task {
+    // Slots are reused, so only a per-enqueue ticket can identify a stale click.
+    #[serde(default)]
+    ticket: String,
     slot: usize,
     #[serde(default)]
     job: bool,
     runner: String,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run: Option<QueueRun>,
     threads: usize,
     wait: u64,
     seconds: u64,
@@ -52,7 +103,7 @@ struct State {
 }
 
 // Serialize the read/modify/write across all app and workflow processes.
-// The queue is insertion ordered. A terminated wrapper releases its OS lock.
+// Waiting tasks follow vector order. A terminated wrapper releases its OS lock.
 fn transaction<T>(dir: &Path, change: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
     fs::create_dir_all(dir).map_err(err)?;
     let start = Instant::now();
@@ -88,20 +139,26 @@ fn transaction<T>(dir: &Path, change: impl FnOnce(&mut State) -> Result<T>) -> R
 fn lease(dir: &Path, slot: usize) -> Result<Option<FileLease>> {
     try_file_lease(&dir.join(format!("slot-{slot}.lock")))
 }
-fn enqueue(dir: &Path, runner: String, job: bool) -> Result<Option<(usize, FileLease)>> {
+fn enqueue(dir: &Path, runner: String, job: bool) -> Result<Option<(Task, FileLease)>> {
     transaction(dir, |s| {
         if s.profile == Profile::Off {
             return Ok(None);
         }
         for slot in 0..128 {
             if let Some(lock) = lease(dir, slot)? {
-                s.tasks.push(Task {
+                let task = Task {
+                    ticket: generation(),
+                    run: queue_run(|key| env::var(key).ok()),
+                    repo: env::var("GITHUB_REPOSITORY")
+                        .ok()
+                        .filter(|repo| repo_parts(repo).is_ok()),
                     slot,
                     job,
                     runner,
                     ..Default::default()
-                });
-                return Ok(Some((slot, lock)));
+                };
+                s.tasks.push(task.clone());
+                return Ok(Some((task, lock)));
             }
         }
         Err("Resource queue full".into())
@@ -152,11 +209,38 @@ pub(crate) struct Report {
     state: State,
     hooks: Option<hooks::Summary>,
 }
+fn do_next(state: &mut State, ticket: &str) -> Result<()> {
+    if state.profile == Profile::Off {
+        return Err("Local scheduling is off.".into());
+    }
+    let selected = state
+        .tasks
+        .iter()
+        .position(|task| !ticket.is_empty() && task.ticket == ticket && task.threads == 0)
+        .ok_or("That job is no longer waiting for capacity.")?;
+    let first = state
+        .tasks
+        .iter()
+        .position(|task| task.threads == 0)
+        .unwrap_or(selected);
+    state.tasks[first..=selected].rotate_right(1);
+    Ok(())
+}
+
 #[tauri::command]
-pub(crate) async fn resource_manager(profile: Option<Profile>) -> Result<Report> {
+pub(crate) async fn resource_manager(
+    profile: Option<Profile>,
+    next: Option<String>,
+) -> Result<Report> {
     background(move || {
         let dir = state_dir()?.join("resources");
         let state = transaction(&dir, |s| {
+            if let Some(ticket) = next {
+                if profile.is_some() {
+                    return Err("Change scheduling and queue order separately.".into());
+                }
+                do_next(s, &ticket)?;
+            }
             if let Some(p) = profile {
                 s.profile = p;
             }
@@ -211,7 +295,7 @@ fn acquire(dir: &Path, worker: Option<(Pid, u64)>) -> Result<Option<(Task, FileL
         .ok()
         .filter(|v| safe_part(v))
         .unwrap_or_else(|| "Local".into());
-    let Some((slot, _lease)) = enqueue(dir, runner.clone(), worker.is_some())? else {
+    let Some((mut task, _lease)) = enqueue(dir, runner, worker.is_some())? else {
         return Ok(None);
     };
     let queued = Instant::now();
@@ -220,12 +304,7 @@ fn acquire(dir: &Path, worker: Option<(Pid, u64)>) -> Result<Option<(Task, FileL
     let mut sys = System::new();
     sys.refresh_cpu_list(sysinfo::CpuRefreshKind::nothing());
     let cores = sys.cpus().len();
-    let mut task = Task {
-        slot,
-        job: worker.is_some(),
-        runner,
-        ..Default::default()
-    };
+    let slot = task.slot;
     loop {
         if let Some((pid, born)) = worker {
             if !hooks::alive(&mut sys, pid, born) {
@@ -240,6 +319,9 @@ fn acquire(dir: &Path, worker: Option<(Pid, u64)>) -> Result<Option<(Task, FileL
         let ready = transaction(dir, |s| {
             let grant = allocate(s, slot, cores, sys.available_memory(), sys.total_memory());
             task.threads = grant.unwrap_or(0);
+            if grant.is_some() {
+                task.run = None;
+            }
             let entry = s
                 .tasks
                 .iter_mut()
@@ -419,6 +501,75 @@ mod tests {
     }
 
     #[test]
+    fn reads_local_run_details_without_requiring_every_field() {
+        let read = |pairs: &[(&str, &str)]| {
+            queue_run(|key| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| value.to_string())
+            })
+        };
+        assert!(read(&[]).is_none());
+        let push = read(&[
+            ("GITHUB_HEAD_REF", ""),
+            ("GITHUB_REF_NAME", "feature/local"),
+            ("GITHUB_RUN_NUMBER", "bad"),
+            ("GITHUB_RUN_ID", "123/job/4"),
+        ])
+        .unwrap();
+        assert_eq!(push.branch.as_deref(), Some("feature/local"));
+        assert!(push.number.is_none());
+        assert!(push.id.is_none());
+        let old: QueueRun = serde_json::from_str(r#"{"number":"782"}"#).unwrap();
+        assert!(old.id.is_none());
+        let tag = read(&[("GITHUB_REF_TYPE", "tag"), ("GITHUB_REF_NAME", "v1")]).unwrap();
+        assert_eq!(tag.branch.as_deref(), Some("Tag v1"));
+    }
+
+    #[test]
+    fn promotion_honors_capacity_and_rejects_stale_tickets() {
+        let dir = env::temp_dir().join(generation());
+        transaction(&dir, |s| {
+            s.profile = Profile::Balanced;
+            Ok(())
+        })
+        .unwrap();
+        let active = enqueue(&dir, "active".into(), true).unwrap().unwrap();
+        let first = enqueue(&dir, "first".into(), true).unwrap().unwrap();
+        let second = enqueue(&dir, "second".into(), false).unwrap().unwrap();
+        let last = enqueue(&dir, "last".into(), true).unwrap().unwrap();
+        transaction(&dir, |s| {
+            s.tasks[0].threads = 3;
+            assert!(do_next(s, &active.0.ticket).is_err());
+            do_next(s, &last.0.ticket)
+        })
+        .unwrap();
+        transaction(&dir, |s| {
+            assert_eq!(
+                s.tasks
+                    .iter()
+                    .map(|t| t.runner.as_str())
+                    .collect::<Vec<_>>(),
+                ["active", "last", "first", "second"]
+            );
+            assert_eq!(s.tasks[0].threads, 3);
+            assert_eq!(allocate(s, first.0.slot, 8, 8 << 30, 16 << 30), None);
+            assert_eq!(allocate(s, last.0.slot, 8, 1 << 30, 16 << 30), None);
+            assert_eq!(allocate(s, last.0.slot, 8, 8 << 30, 16 << 30), Some(3));
+            Ok(())
+        })
+        .unwrap();
+        let stale = last.0.ticket;
+        drop(last.1);
+        let replacement = enqueue(&dir, "last".into(), true).unwrap().unwrap();
+        assert_eq!(replacement.0.slot, last.0.slot);
+        assert!(transaction(&dir, |s| do_next(s, &stale)).is_err());
+        drop((active, first, second, replacement));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn removes_abandoned_leases() {
         let dir = env::temp_dir().join(generation());
         assert!(enqueue(&dir, "test".into(), false).unwrap().is_none());
@@ -429,7 +580,7 @@ mod tests {
         .unwrap();
         let first = enqueue(&dir, "one".into(), false).unwrap().unwrap();
         let second = enqueue(&dir, "two".into(), false).unwrap().unwrap();
-        assert_ne!(first.0, second.0);
+        assert_ne!(first.0.slot, second.0.slot);
         drop(first);
         transaction(&dir, |s| {
             assert_eq!(s.tasks.len(), 1);

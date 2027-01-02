@@ -51,7 +51,6 @@
   color: var(--warn);
 }
 .queue-tip {
-  margin-top: -12px;
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
@@ -169,4 +168,38 @@
 }
 .table-warn .warn-mark {
   padding-top: 2px;
+}
+.rail-fold {
+  padding: 0 12px 6px;
+}
+.repo-bar,
+.queue-fold {
+  display: flex;
+  align-items: center;
+}
+.repo-bar h2 {
+  flex: 1;
+  min-width: 0;
+}
+.queue-fold {
+  cursor: pointer;
+  padding: 4px 0;
+  gap: 6px;
+  background: transparent;
+  border: 0;
+  font: inherit;
+  color: inherit;
+}
+.queue-fold:hover {
+  color: var(--ink-soft);
+}
+.queue-pages {
+  margin-left: auto;
+}
+.queue-part li.local-queue-row {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 84px;
+  font: 400 13px/18px var(--font-sans);
+}
+.local-queue-row > :last-child {
+  justify-self: center;
 }

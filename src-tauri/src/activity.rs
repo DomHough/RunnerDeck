@@ -202,20 +202,41 @@ fn waiting_in(repo: &str, jobs: Vec<Job>) -> Vec<Waiting> {
         .collect()
 }
 fn runs_with(repo: &str, status: &str, requests: &AtomicUsize) -> Result<Vec<concurrency::Run>> {
-    requests.fetch_add(1, Ordering::Relaxed);
-    let mut response = github::api(
-        Method::GET,
-        &format!("repos/{repo}/actions/runs?status={status}&per_page=100"),
-    )?;
-    let total = response["total_count"].as_u64();
-    let runs: Vec<concurrency::Run> =
-        serde_json::from_value(response["workflow_runs"].take()).map_err(err)?;
-    if total.is_some_and(|n| n > runs.len() as u64) {
-        return Err(format!(
-            "More than 100 {status} runs. Check the full queue on GitHub."
-        ));
+    run_pages(status, requests, |page| {
+        github::api(
+            Method::GET,
+            &format!("repos/{repo}/actions/runs?status={status}&per_page=100&page={page}"),
+        )
+    })
+}
+
+fn run_pages(
+    status: &str,
+    requests: &AtomicUsize,
+    mut get: impl FnMut(usize) -> Result<serde_json::Value>,
+) -> Result<Vec<concurrency::Run>> {
+    let mut runs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // GitHub limits filtered run searches to 1,000 results.
+    for page in 1..=10 {
+        requests.fetch_add(1, Ordering::Relaxed);
+        let mut response = get(page)?;
+        let total = response["total_count"].as_u64();
+        let found: Vec<concurrency::Run> =
+            serde_json::from_value(response["workflow_runs"].take()).map_err(err)?;
+        let last = total.map_or(found.len() < 100, |n| n <= page as u64 * 100);
+        if found.is_empty() && !last {
+            return Err(format!("Incomplete list of {status} runs. Try again."));
+        }
+        // New runs can shift the page boundary during a scan.
+        runs.extend(found.into_iter().filter(|run| seen.insert(run.id)));
+        if last {
+            return Ok(runs);
+        }
     }
-    Ok(runs)
+    Err(format!(
+        "Reached GitHub’s 1,000 {status} run search limit. Check the full queue on GitHub."
+    ))
 }
 fn repo_queue(repo: &str, requests: &AtomicUsize) -> Result<(Vec<Waiting>, Vec<Held>)> {
     repo_parts(repo)?;
@@ -717,6 +738,23 @@ mod tests {
         ] {
             assert!(!is_job_url(url), "{url}");
         }
+    }
+
+    #[test]
+    fn run_scan_follows_pages_and_deduplicates_moving_runs() {
+        let requests = AtomicUsize::new(0);
+        let runs =
+            run_pages("pending", &requests, |page| {
+                let ids = if page == 1 { 1..=100 } else { 100..=101 };
+                let rows: Vec<_> = ids.map(|id| serde_json::json!({
+                "id":id,"run_number":id,"path":"ci.yml","head_sha":"abc","html_url":"url"
+            })).collect();
+                Ok(serde_json::json!({"total_count":102,"workflow_runs":rows}))
+            })
+            .unwrap();
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        assert_eq!(runs.len(), 101);
+        assert_eq!(runs[100].id, 101);
     }
 
     #[test]

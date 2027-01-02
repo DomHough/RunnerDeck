@@ -130,7 +130,7 @@ export function analyze(files: Record<string, string>): Analysis {
         throw Error("Invalid or unsupported YAML");
       const mapping = doc.get("jobs");
       if (!isMap(mapping)) throw Error("Missing jobs");
-      const entries = object(doc.toJS({ maxAliasCount: 0 }).jobs);
+      const entries = object(doc.toJS({ maxAliasCount: 100 }).jobs);
       count++;
       for (const [name, raw] of Object.entries(entries)) {
         const node = mapping.get(name, true);

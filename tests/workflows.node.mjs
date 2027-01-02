@@ -189,3 +189,37 @@ test("stable drafts take priority and manual development builds stay opt-in", ()
     { channel: "prod", sha: "stable", tag: "v1.2.0" },
   );
 });
+
+test("workflow anchors can share filters, conditions and targets within bounded expansion", () => {
+  const result = analyze({
+    "engine.yml": `on:
+  push: {paths-ignore: &docs ["docs/**"]}
+  pull_request: {paths-ignore: *docs}
+jobs:
+  test:
+    runs-on: &machine [self-hosted, macOS]
+    steps:
+      - if: &full github.event_name != 'pull_request'
+        run: test
+      - if: *full
+        run: check
+  build:
+    runs-on: *machine`,
+  });
+  assert.deepEqual(result.warnings, []);
+  assert.deepEqual(
+    result.jobs.map((job) => job.labels),
+    [
+      ["self-hosted", "macOS"],
+      ["self-hosted", "macOS"],
+    ],
+  );
+  assert.equal(parse("  test: {runs-on: *missing}").count, 0);
+  assert.equal(
+    parse(`  test:
+    runs-on: self-hosted
+    steps: [&a [a], &b [${Array(20).fill("*a").join(",")}], [${Array(20).fill("*b").join(",")}]]`)
+      .count,
+    0,
+  );
+});

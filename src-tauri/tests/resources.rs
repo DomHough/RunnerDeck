@@ -139,6 +139,12 @@ fn hooks_control_unmodified_jobs_and_recover_after_cancellation() {
         Command::new(folder.join("bin/Runner.Worker"))
             .env("HOME", &home)
             .env_remove("XDG_DATA_HOME")
+            .env("GITHUB_REPOSITORY", "other/project")
+            .env("GITHUB_WORKFLOW", "Engine validation")
+            .env("GITHUB_RUN_NUMBER", "782")
+            .env("GITHUB_RUN_ID", "9876543210")
+            .env("GITHUB_REF_NAME", "51/merge")
+            .env("GITHUB_HEAD_REF", "feature/animation")
             .env("RD_MOCK_JOB", folder)
             .args(["--exact", "simulated_job", "--nocapture"])
             .spawn()
@@ -160,6 +166,13 @@ fn hooks_control_unmodified_jobs_and_recover_after_cancellation() {
     wait(&|| read()["tasks"].as_array().unwrap().len() == 2);
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert!(!two.join("started").exists());
+    assert_eq!(read()["tasks"][1]["repo"], "org/project");
+    assert_eq!(
+        read()["tasks"][1]["run"],
+        serde_json::json!({
+            "workflow":"Engine validation", "number":"782", "id":"9876543210", "branch":"feature/animation"
+        })
+    );
     first.kill().unwrap();
     first.wait().unwrap();
     wait(&|| two.join("started").exists());
@@ -167,6 +180,11 @@ fn hooks_control_unmodified_jobs_and_recover_after_cancellation() {
     assert!(second.wait().unwrap().success());
     wait(&|| read()["history"].as_array().unwrap().len() == 2);
     assert_eq!(read()["tasks"], serde_json::json!([]));
+    assert!(read()["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t.get("run").is_none()));
     fs::write(&state, r#"{"profile":"off","tasks":[],"history":[]}"#).unwrap();
     assert_eq!(sync()["configured"], 0);
     assert_eq!(
