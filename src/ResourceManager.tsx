@@ -14,10 +14,25 @@ type Task = {
   code: number | null;
 };
 const profiles = {
-  off: "Jobs run with their original settings.",
-  personal: "One job at a time · 50% of logical cores · 6 GiB memory reserve",
-  balanced: "Up to two jobs · 75% of logical cores · 4 GiB memory reserve",
-  dedicated: "Up to three jobs · 90% of logical cores · 2 GiB memory reserve",
+  off: ["Off", "Use workflow settings", "No scheduling", "Run as usual"],
+  personal: [
+    "Personal",
+    "1 job · 50% CPU budget",
+    "6 GiB reserve",
+    "Keep apps responsive",
+  ],
+  balanced: [
+    "Balanced",
+    "2 jobs · 75% CPU budget",
+    "4 GiB reserve",
+    "Share with other apps",
+  ],
+  dedicated: [
+    "Dedicated",
+    "3 jobs · 90% CPU budget",
+    "2 GiB reserve",
+    "Prioritize builds",
+  ],
 };
 type Profile = keyof typeof profiles;
 type Report = {
@@ -30,6 +45,7 @@ type Report = {
 export function ResourceManager() {
   const [report, setReport] = useState<Report>();
   const [summary, setSummary] = useState<Report["hooks"]>();
+  const [pollError, setPollError] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const visible = useVisible();
@@ -44,10 +60,10 @@ export function ResourceManager() {
         });
         if (!closed) {
           setReport(result);
-          setError("");
+          setPollError("");
         }
       } catch (e) {
-        if (!closed) setError(String(e));
+        if (!closed) setPollError(String(e));
       } finally {
         if (!closed) timer = setTimeout(poll, 3000);
       }
@@ -59,6 +75,7 @@ export function ResourceManager() {
     };
   }, [visible, saving]);
   async function save(profile: Profile) {
+    setSummary(undefined);
     setSaving(true);
     try {
       const saved = await invoke<Report>("resource_manager", { profile });
@@ -76,46 +93,79 @@ export function ResourceManager() {
       <div className="perf-line">
         <h3>Resource manager</h3>
         {report && (
-          <label>
-            Build profile{" "}
-            <select
-              disabled={saving}
-              value={report.profile}
-              onChange={(e) => void save(e.target.value as Profile)}
-            >
-              {Object.keys(profiles).map((p) => (
-                <option value={p} key={p}>
-                  {p.charAt(0).toUpperCase() + p.slice(1)}
-                </option>
-              ))}
-            </select>
-          </label>
+          <small>
+            {saving
+              ? "Applying…"
+              : report.profile === "off"
+                ? "Scheduling off"
+                : profiles[report.profile][0] +
+                  " · " +
+                  report.tasks.length +
+                  (report.tasks.length === 1
+                    ? " managed job"
+                    : " managed jobs")}
+          </small>
         )}
       </div>
+      {pollError && <p role="alert">{pollError}</p>}
       {error && <p role="alert">{error}</p>}
       {report && (
         <>
-          <p>{profiles[report.profile]}</p>
           <p>
-            Choosing a profile installs a local job-start hook on registered
-            runners. Workflows stay unchanged. Restart runners already online
-            once when idle to load the hook.
+            Limit how many builds run at once so your machine stays responsive.
+            Extra jobs wait for capacity. The CPU budget guides Rust build and
+            test threads. Actual usage can be higher.
           </p>
-          {report.profile !== "off" && (
-            <p>
+          <div className="profiles" role="group" aria-label="Build profile">
+            {(Object.keys(profiles) as Profile[]).map((key) => {
+              const [name, jobs, reserve, goal] = profiles[key];
+              const selected = report.profile === key;
+              return (
+                <button
+                  type="button"
+                  key={key}
+                  disabled={saving}
+                  aria-pressed={selected}
+                  onClick={() => {
+                    if (!selected) void save(key);
+                  }}
+                >
+                  <b>
+                    {name}
+                    {selected && <span aria-hidden="true">✓</span>}
+                  </b>
+                  <span className="profile-goal">{goal}</span>
+                  <span>{jobs}</span>
+                  <span>{reserve}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="perf-line setup-note">
+            <span>
+              Profiles apply to new jobs on local runners. Workflows stay
+              unchanged.{" "}
+              {!summary &&
+                "After first setup, restart online runners once when idle."}
+            </span>
+            {report.profile !== "off" && (
               <button
+                className="rd-btn rd-btn-small rd-btn-secondary"
                 type="button"
                 disabled={saving}
                 onClick={() => void save(report.profile)}
               >
                 Recheck runners
               </button>
-            </p>
-          )}
+            )}
+          </div>
           {summary && (
             <div role="status">
               {report.profile !== "off" && (
-                <p>{summary.configured} runners configured.</p>
+                <p>
+                  {summary.configured}{" "}
+                  {summary.configured === 1 ? "runner" : "runners"} configured.
+                </p>
               )}
               {summary.restart.length > 0 && (
                 <p>
@@ -130,10 +180,11 @@ export function ResourceManager() {
           <details>
             <summary>How job scheduling works</summary>
             <p>
-              Jobs share capacity across runners using this account, even with
-              the app closed. Waiting starts after GitHub assigns a job and
-              counts toward its timeout. After 30 minutes the job proceeds
-              without limits.
+              Selecting a profile installs a local job-start hook on registered
+              runners. Jobs share capacity across runners using this account,
+              even with the app closed. Waiting starts after GitHub assigns a
+              job and counts toward its timeout. After 30 minutes the job
+              proceeds without limits.
             </p>
             <p>
               Active jobs keep their slots. New jobs wait for free slots and
@@ -146,7 +197,7 @@ export function ResourceManager() {
               waiting jobs and removes RunnerDeck’s start hook setting.
             </p>
           </details>
-          {report.tasks.length === 0 && <p>No managed jobs active.</p>}
+
           {report.tasks.map((t) => (
             <div className="perf-line perf-worker" key={t.slot}>
               <span>{t.runner}</span>

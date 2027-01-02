@@ -1,25 +1,49 @@
+import { ChartPair } from "./ChartInspector";
+import { UsageChart, type Reading } from "./UsageChart";
+import {
+  JobCharts,
+  TimeRange,
+  percent,
+  ram,
+  gib,
+  type Trace,
+} from "./JobCharts";
 import { ResourceManager } from "./ResourceManager";
 import { useVisible } from "./visibility";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-type Worker = { id: string | null; seconds: number };
-type Sample = {
-  cores: number;
+type Worker = {
+  step?: string | null;
+  id: string | null;
+  seconds: number;
+  pid: number;
+  started: number;
+  processes: number;
   cpu: number;
   memory: number;
+};
+type Sample = Reading & {
+  cores: number;
   total: number;
   swap: number;
   workers: Worker[];
+  recording_error?: string;
 };
-type Job = Worker & { start: number; outcome: string };
+type Job = {
+  trace?: Trace;
+  id: string;
+  seconds: number;
+  start: number;
+  outcome: string;
+};
 const started = new Intl.DateTimeFormat(undefined, {
   month: "short",
   day: "numeric",
   hour: "2-digit",
   minute: "2-digit",
 });
-const gib = (bytes: number) => (bytes / 2 ** 30).toFixed(1) + " GiB";
+
 function elapsed(seconds: number) {
   const mins = Math.floor(seconds / 60);
   return mins >= 60
@@ -29,8 +53,175 @@ function elapsed(seconds: number) {
 const preference = "runnerdeck.workerTarget";
 const profileKey = "runnerdeck.capacityProfile";
 
+const identity = (worker: Worker) => worker.pid + "-" + worker.started;
+
+function WorkerRow({
+  worker,
+  points,
+  end,
+  minutes,
+}: {
+  minutes: number;
+  worker: Worker;
+  points: Reading[];
+  end: number;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const last = points.at(-1);
+  if (!last) return null;
+  const live = last.at === end;
+  const name = worker.id ?? "Unmapped worker";
+  return (
+    <tbody>
+      <tr>
+        <td>
+          <button
+            className="worker-toggle"
+            aria-expanded={expanded}
+            aria-label={`Charts for ${name}, PID ${worker.pid}`}
+            onClick={() => setExpanded(!expanded)}
+          >
+            <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>
+            <span>
+              {name} <small>PID {worker.pid}</small>
+            </span>
+          </button>
+        </td>
+        {live ? (
+          <>
+            <td>{worker.processes}</td>
+            <td>{percent(worker.cpu)}</td>
+            <td>{ram(worker.memory)}</td>
+            <td>{elapsed(worker.seconds)}</td>
+          </>
+        ) : (
+          <td colSpan={4}>
+            <small>
+              Last seen {elapsed(Math.round((end - last.at) / 1000))} ago
+            </small>
+          </td>
+        )}
+      </tr>
+      {expanded && (
+        <tr>
+          <td colSpan={5}>
+            <JobCharts
+              trace={worker}
+              recent={points}
+              until={end}
+              live={live}
+              minutes={minutes}
+            />
+          </td>
+        </tr>
+      )}
+    </tbody>
+  );
+}
+
+function Workers({
+  samples,
+  end,
+  minutes,
+}: {
+  samples: Sample[];
+  end: number;
+  minutes: number;
+}) {
+  const series = new Map<string, { worker: Worker; points: Reading[] }>();
+  for (const sample of samples) {
+    for (const worker of sample.workers) {
+      const key = identity(worker);
+      const points = series.get(key)?.points ?? [];
+      points.push({
+        at: sample.at,
+        cpu: worker.cpu,
+        memory: worker.memory,
+        step: worker.step,
+      });
+      series.set(key, { worker, points });
+    }
+  }
+  if (!series.size)
+    return <p>No worker processes detected. Idle listeners are excluded.</p>;
+  const ordered = Array.from(series.values()).sort(
+    (a, b) =>
+      (b.points.at(-1)?.at ?? 0) - (a.points.at(-1)?.at ?? 0) ||
+      b.worker.seconds - a.worker.seconds,
+  );
+  return (
+    <>
+      <table className="workers">
+        <thead>
+          <tr>
+            <th>Runner / PID</th>
+            <th>Processes</th>
+            <th>CPU</th>
+            <th>RAM</th>
+            <th>Elapsed</th>
+          </tr>
+        </thead>
+        {ordered.map((row) => (
+          <WorkerRow
+            key={identity(row.worker)}
+            {...row}
+            end={end}
+            minutes={minutes}
+          />
+        ))}
+      </table>
+      <small>
+        Includes child processes. Worker CPU shows 100% per logical core. RAM
+        sums resident memory and can count shared pages twice.
+      </small>
+    </>
+  );
+}
+
+function JobRow({ job }: { job: Job }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <tbody>
+      <tr>
+        <td>
+          {job.trace ? (
+            <button
+              className="worker-toggle"
+              aria-expanded={open}
+              aria-label={`Recorded charts for ${job.id}, PID ${job.trace.pid}`}
+              onClick={() => setOpen(!open)}
+            >
+              <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+              <span>
+                {job.id} <small>PID {job.trace.pid}</small>
+              </span>
+            </button>
+          ) : (
+            job.id
+          )}
+        </td>
+        <td>{started.format(job.start * 1000)}</td>
+        <td>{elapsed(job.seconds)}</td>
+        <td data-outcome={job.outcome}>{job.outcome}</td>
+      </tr>
+      {open && job.trace && (
+        <tr>
+          <td colSpan={4}>
+            <JobCharts
+              trace={job.trace}
+              until={(job.start + job.seconds) * 1000}
+            />
+          </td>
+        </tr>
+      )}
+    </tbody>
+  );
+}
+
 export function Performance({ ids }: { ids: string[] }) {
-  const [sample, setSample] = useState<Sample>();
+  const [minutes, setMinutes] = useState(2);
+  const [points, setPoints] = useState<Sample[]>([]);
+  const sample = points.at(-1);
   const [history, setHistory] = useState<Job[]>();
   const [error, setError] = useState("");
   const [target, setTarget] = useState(() => {
@@ -52,10 +243,15 @@ export function Performance({ ids }: { ids: string[] }) {
     const args = { ids: JSON.parse(key) };
     async function poll() {
       try {
-        const next = await invoke<Sample>("performance_snapshot", args);
+        const samples = await invoke<Sample[]>("performance_snapshot", {
+          ...args,
+          minutes,
+        });
         if (closed) return;
-        setSample(next);
-        const active = JSON.stringify(next.workers.map((w) => w.id));
+        setPoints(samples);
+        const next = samples.at(-1);
+        if (!next) return;
+        const active = JSON.stringify(next.workers.map(identity));
         if (workers !== active || Date.now() - lastHistory >= 30000) {
           const recent = await invoke<Job[]>("performance_history", args);
           if (closed) return;
@@ -75,7 +271,7 @@ export function Performance({ ids }: { ids: string[] }) {
       closed = true;
       clearTimeout(timer);
     };
-  }, [key, visible]);
+  }, [key, visible, minutes]);
 
   const count = sample?.workers.length ?? 0;
   const cores = sample?.cores ?? 1;
@@ -95,40 +291,55 @@ export function Performance({ ids }: { ids: string[] }) {
         <p>Reading this machine…</p>
       ) : (
         <>
-          <div className="perf-cards">
-            <div>
-              CPU<strong>{Math.round(sample.cpu)}%</strong>
-              {sample.cores} logical cores
+          {sample.recording_error && (
+            <div role="alert" className="error-banner">
+              Worker recording failed. {sample.recording_error}
             </div>
-            <div>
-              Memory<strong>{gib(sample.memory)}</strong>of {gib(sample.total)}
-            </div>
-            <div>
-              Swap in use<strong>{gib(sample.swap)}</strong>System-wide
-            </div>
-            <div>
-              Active jobs<strong>{count}</strong>Across this machine
-            </div>
+          )}
+          <div className="perf-line chart-range">
+            <b>Machine usage</b>
+            <TimeRange minutes={minutes} select={setMinutes} />
+          </div>
+          <ChartPair points={points} end={sample.at} span={minutes * 60000}>
+            <UsageChart
+              minutes={minutes}
+              points={points}
+              metric="cpu"
+              maximum={100}
+              format={percent}
+            />
+            <UsageChart
+              minutes={minutes}
+              points={points}
+              metric="memory"
+              maximum={sample.total}
+              format={gib}
+            />
+          </ChartPair>
+          <div className="perf-stats">
+            <span>{cores} logical cores</span>
+            <span>
+              Swap in use <b>{gib(sample.swap)}</b>
+            </span>
+            <span>
+              Active jobs <b>{count}</b>
+            </span>
           </div>
           <div className="perf-line">
-            <h3>Live workers</h3>
-            <small>Updates every 3 seconds</small>
+            <h3>Workers</h3>
+            <small>Expand a worker for charts · Updates every 3 seconds</small>
           </div>
-          {sample.workers.map((w, i) => (
-            <div className="perf-line perf-worker" key={i}>
-              <span>
-                <i className="dot online" /> {w.id ?? "Unmapped worker"}
-              </span>
-              <time>{elapsed(w.seconds)}</time>
-            </div>
-          ))}
-          {!count && (
-            <p>No worker processes detected. Idle listeners are excluded.</p>
-          )}
+          <Workers samples={points} end={sample.at} minutes={minutes} />
           <ResourceManager />
-          <div className="perf-plan">
+          <details className="perf-plan manual">
+            <summary>
+              <b>Manual tuning guide</b> · Cargo calculator only
+            </summary>
+            <p>
+              Estimate build threads per job. These settings only change this
+              estimate.
+            </p>
             <div className="perf-line">
-              <h3>Manual tuning guide</h3>
               <div className="perf-controls">
                 <label>
                   Machine{" "}
@@ -163,26 +374,22 @@ export function Performance({ ids }: { ids: string[] }) {
             </div>
             {count > target && (
               <strong role="status">
-                {count - target} over target. Builds may compete for CPU and
-                memory.
+                {count - target} over your manual target.
               </strong>
             )}
             <p>
-              For Rust builds, try <code>CARGO_BUILD_JOBS={slots}</code> per
-              job.{" "}
+              Suggested setting · <code>CARGO_BUILD_JOBS={slots}</code> per job.{" "}
               {dedicated
                 ? "Dedicated mode reserves one logical core when possible."
                 : "Shared mode budgets half the logical cores for builds."}{" "}
-              The estimate allows for {jobs} {jobs === 1 ? "job" : "jobs"} and
-              rounds down to at least one slot each.
+              Calculated for {jobs} {jobs === 1 ? "job" : "jobs"}.
             </p>
-            <p>This local guide leaves scheduling and workflows unchanged.</p>
-          </div>
+          </details>
         </>
       )}
       <div className="perf-line">
         <h3>Recent jobs</h3>
-        <small>Up to 5 per runner · local time</small>
+        <small>Expand a recorded job for charts · Local time</small>
       </div>
       {ids.length > 1 && (
         <select
@@ -208,21 +415,21 @@ export function Performance({ ids }: { ids: string[] }) {
               <th>Result</th>
             </tr>
           </thead>
-          <tbody>
-            {rows.map((job, i) => (
-              <tr key={i}>
-                <td>{job.id}</td>
-                <td>{started.format(job.start * 1000)}</td>
-                <td>{elapsed(job.seconds)}</td>
-                <td data-outcome={job.outcome}>{job.outcome}</td>
-              </tr>
-            ))}
-          </tbody>
+          {rows.map((job) => (
+            <JobRow
+              key={
+                job.trace
+                  ? job.trace.started + "-" + job.trace.pid
+                  : job.id + job.start
+              }
+              job={job}
+            />
+          ))}
         </table>
       ) : (
         <p>
           {history
-            ? "No completed jobs found in recent local diagnostics."
+            ? "No completed jobs or recordings yet."
             : "Reading job history…"}
         </p>
       )}
