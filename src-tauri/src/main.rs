@@ -510,6 +510,7 @@ fn main() {
             storage::completion::completion_hook,
             storage::runner_storage,
             storage::cache::build_cache,
+            storage::cache::sccache_tool,
             storage::storage_policy,
             storage::save_storage_policy,
             storage::clean_workspace,

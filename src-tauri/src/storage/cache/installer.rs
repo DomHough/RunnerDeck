@@ -133,8 +133,13 @@ mod tests {
         let base = env::temp_dir().join(format!("Application Support {}", generation()));
         TEST_ROOT.with(|r| *r.borrow_mut() = Some(base.clone()));
         fs::create_dir_all(state_dir().unwrap()).unwrap();
-        let path = install().unwrap();
-        assert_eq!(binary().unwrap(), path);
+        let path = match compiler_tool(false).unwrap() {
+            Some(_) => install().unwrap(),
+            None => compiler_tool(true).unwrap().unwrap(),
+        };
+        assert_eq!(compiler_tool(false).unwrap().unwrap(), path);
+        assert_eq!(compiler_tool(true).unwrap().unwrap(), path);
+        assert!(!base.join("cache").exists());
         #[cfg(unix)]
         super::super::tests::compiler_reuses_output_across_checkouts();
         fs::remove_dir_all(base).unwrap();
