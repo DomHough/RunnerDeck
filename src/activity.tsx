@@ -37,7 +37,6 @@ export function MarkIcon({ mark, label }: { mark: Mark; label: string }) {
       >
         <circle cx={7} cy={7} r={2.5} fill="currentColor" />
         <circle
-          className="rd-orbit"
           cx={7}
           cy={7}
           r={5.75}

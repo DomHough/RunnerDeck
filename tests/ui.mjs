@@ -360,6 +360,30 @@ try {
   assert.equal(await btn("Stop anyway").count(), 0);
   await btn("Keep running").click();
   await p.evaluate(() => {
+    window.model.runner.current_job = "Build";
+  });
+  const runningIcon = p.locator(".rd-glyph-working").first();
+  await runningIcon.waitFor();
+  await btn("Queue").click();
+  const queueIcon = p.locator(".step-icon-live").first();
+  await queueIcon.waitFor();
+  for (const icon of [runningIcon, queueIcon]) {
+    const transform = await icon.evaluate(
+      (el) => window.getComputedStyle(el).transform,
+    );
+    await p.waitForFunction(
+      ([el, before]) => window.getComputedStyle(el).transform !== before,
+      [await icon.elementHandle(), transform],
+    );
+  }
+  await p.emulateMedia({ reducedMotion: "reduce" });
+  for (const icon of [runningIcon, queueIcon]) {
+    assert.equal(await icon.evaluate((el) => el.getAnimations().length), 0);
+  }
+  await p.emulateMedia({ reducedMotion: "no-preference" });
+  await runningIcon.click();
+  await p.evaluate(() => {
+    window.model.runner.current_job = null;
     window.model.active = false;
     window.model.runner.running = false;
   });
