@@ -1,4 +1,5 @@
 //! Repository-local caches, shared only by installations explicitly opted in.
+mod installer;
 use super::*;
 use completion::{read_optional, replace, text_path};
 
@@ -10,6 +11,8 @@ pub enum Request {
     Save {
         dependencies: bool,
         compiler: bool,
+        #[serde(default)]
+        repository: bool,
         limit: u32,
     },
     Clear,
@@ -20,6 +23,7 @@ pub struct Report {
     dependencies: bool,
     compiler: bool,
     available: bool,
+    configured: usize,
     limit: u32,
     path: PathBuf,
     bytes: Option<u64>,
@@ -41,11 +45,16 @@ fn binary() -> Option<PathBuf> {
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
     ]);
-    paths
+    let system = paths
         .into_iter()
         .filter(|p| p.is_absolute())
         .map(|p| p.join(format!("sccache{}", env::consts::EXE_SUFFIX)))
-        .find(|p| p.is_file())
+        .filter(|p| p.is_file());
+    installer::managed()
+        .ok()
+        .into_iter()
+        .chain(system)
+        .find(|p| p.is_file() && installer::compatible(p))
 }
 
 fn directory(p: &Path, create: bool) -> Result<bool> {
@@ -298,10 +307,66 @@ fn server(root: &Path, stop: bool) -> Result<Option<Stats>> {
     }))
 }
 
+struct Change {
+    path: PathBuf,
+    before: String,
+    after: String,
+    existed: bool,
+}
+
+fn plan(changes: &mut Vec<Change>, path: PathBuf, before: String, after: String) -> Result<()> {
+    if before != after {
+        changes.push(Change {
+            existed: path.try_exists().map_err(err)?,
+            path,
+            before,
+            after,
+        });
+    }
+    Ok(())
+}
+
+fn apply(changes: &[Change]) -> Result<()> {
+    for (index, change) in changes.iter().enumerate() {
+        let write = || {
+            if read_optional(&change.path)? != change.before {
+                return Err("Cache settings changed. Refresh and try again.".into());
+            }
+            replace(&change.path, &change.after, 0o600)
+        };
+        if let Err(mut error) = write() {
+            for previous in changes[..index].iter().rev() {
+                let restored = if read_optional(&previous.path).as_ref() != Ok(&previous.after) {
+                    Err("File changed".into())
+                } else if previous.existed {
+                    replace(&previous.path, &previous.before, 0o600)
+                } else {
+                    fs::remove_file(&previous.path).map_err(err)
+                };
+                if let Err(e) = restored {
+                    error.push_str(&format!(
+                        " Could not restore {}: {e}",
+                        previous.path.display()
+                    ));
+                }
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Peers {
+    leases: Vec<FileLease>,
+    changes: Vec<Change>,
+    count: usize,
+}
+
 // The caller holds the selected installation and lifecycle leases. Include
 // case variants of the same GitHub repository on case-sensitive volumes.
-fn lock_peers(dir: &Path, root: &Path) -> Result<Vec<FileLease>> {
-    let mut leases = vec![];
+fn lock_peers(dir: &Path, root: &Path, enable: Option<&str>) -> Result<Peers> {
+    let mut peers = Peers::default();
     let mut issues = vec![];
     let base = crate::root()?;
     for owner in directories(&base, &mut issues)? {
@@ -316,22 +381,37 @@ fn lock_peers(dir: &Path, root: &Path) -> Result<Vec<FileLease>> {
                 if peer.canonicalize().map_err(err)? == dir.canonicalize().map_err(err)? {
                     continue;
                 }
-                let data = read_optional(&peer.join(".env"))?;
-                if !data.lines().any(|l| key(l) == MARKER) {
+                let file = peer.join(".env");
+                if enable.is_some() {
+                    if !peer.join(META).try_exists().map_err(err)? {
+                        if peer.join(".runner").try_exists().map_err(err)? {
+                            return Err(format!("Refresh runner metadata for {}", peer.display()));
+                        }
+                        continue;
+                    }
+                } else if !read_optional(&file)?.lines().any(|l| key(l) == MARKER) {
                     continue;
                 }
-                leases.push(installation_lock(&peer)?);
-                split_env(&peer, root, &data)?;
+                peers.leases.push(installation_lock(&peer)?);
                 let runner = load(&peer)?;
-                leases.push(lifecycle_lock(registration_id(&peer, &runner)?)?);
+                let agent = target(&peer, &identity(&peer, &runner)?)?;
+                peers.leases.push(lifecycle_lock(agent)?);
                 stopped(&peer, &runner).map_err(|e| format!("{}: {e}", runner.name))?;
+                let data = read_optional(&file)?;
+                let (deps, _, rest) = split_env(&peer, root, &data)?;
+                if let Some(wrapper) = enable {
+                    let updated = merge(rest, &block(&peer, root, deps, Some(wrapper))?)
+                        .map_err(|e| format!("{}: {e}", runner.name))?;
+                    plan(&mut peers.changes, file, data, updated)?;
+                }
+                peers.count += 1;
             }
         }
     }
     if !issues.is_empty() {
         return Err(issues.join("\n"));
     }
-    Ok(leases)
+    Ok(peers)
 }
 
 fn clear(root: &Path) -> Result<()> {
@@ -364,7 +444,8 @@ pub(crate) fn manage(dir: &Path, expected: &str, request: Request) -> Result<Rep
     );
     let exists = directory(root.parent().unwrap(), create)? && directory(&root, create)?;
     let mut limit = read_limit(&root)?;
-    let exe = binary();
+    let mut exe = binary();
+    let mut configured = 0;
     let mut bytes = None;
     let mut stats = None;
     if exists {
@@ -388,54 +469,56 @@ pub(crate) fn manage(dir: &Path, expected: &str, request: Request) -> Result<Rep
             dependencies: d,
             compiler: c,
             limit: n,
+            repository,
         } => {
             let _lease = lifecycle_lock(agent)?;
             stopped(dir, &runner)?;
+            if repository && !c {
+                return Err("Select compiler caching to enable it for all runners".into());
+            }
+            let install = c && exe.is_none();
+            if install {
+                exe = Some(installer::managed()?);
+            }
             let wrapper = if c {
-                let path = text_path(exe.as_deref().ok_or("Install sccache first")?)?;
-                let version = checked(command(path).arg("--version"), "Check sccache")?;
-                if !version
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|v| semver::Version::parse(v).ok())
-                    .is_some_and(|v| v >= semver::Version::new(0, 23, 0))
-                {
-                    return Err(
-                        "Install sccache 0.23.0 or later for per-checkout path normalization"
-                            .into(),
-                    );
-                }
-                Some(path)
+                exe.as_deref().map(text_path).transpose()?
             } else {
                 None
             };
             let updated = merge(rest, &block(dir, &root, d, wrapper)?)?;
-            let _peers = if c && n != limit {
-                Some(lock_peers(dir, &root)?)
+            let mut peers = if repository || (c && n != limit) {
+                lock_peers(dir, &root, if repository { wrapper } else { None })?
             } else {
-                None
+                Peers::default()
             };
+            let mut changes = vec![];
+            let file = root.join("cache.toml");
             if c {
-                let conf = config(&root, n)?;
-                let file = root.join("cache.toml");
-                if n != limit || !file.is_file() {
-                    if file.is_file() {
-                        server(&root, true)?;
-                    }
-                    replace(&file, &conf, 0o600)?;
-                    limit = n;
+                plan(
+                    &mut changes,
+                    file.clone(),
+                    read_optional(&file)?,
+                    config(&root, n)?,
+                )?;
+                if install {
+                    exe = Some(installer::install()?);
                 }
+                if !changes.is_empty() && file.is_file() {
+                    server(&root, true)?;
+                }
+                limit = n;
             }
-            if updated != data {
-                replace(&envfile, &updated, 0o600)?;
-            }
+            plan(&mut changes, envfile, data, updated)?;
+            changes.append(&mut peers.changes);
+            apply(&changes)?;
+            configured = if repository { 1 + peers.count } else { 1 };
             dependencies = d;
             compiler = c;
         }
         Request::Clear => {
             let _lease = lifecycle_lock(agent)?;
             stopped(dir, &runner)?;
-            let _peers = lock_peers(dir, &root)?;
+            let _peers = lock_peers(dir, &root, None)?;
             if exists {
                 if root.join("cache.toml").is_file() {
                     server(&root, true)?;
@@ -448,6 +531,7 @@ pub(crate) fn manage(dir: &Path, expected: &str, request: Request) -> Result<Rep
         dependencies,
         compiler,
         available: exe.is_some(),
+        configured,
         limit,
         path: root,
         bytes,
@@ -469,6 +553,7 @@ mod tests {
         Request::Save {
             dependencies: enabled,
             compiler: false,
+            repository: false,
             limit: 10,
         }
     }
@@ -499,6 +584,83 @@ mod tests {
             assert!(manage(&dir, &id, save_deps(true)).is_err());
             assert_eq!(read_optional(&env).unwrap(), custom);
         }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn failed_write_restores_earlier_files() {
+        let (base, dir, _) = scenario(Policy::Retain);
+        let file = dir.join(".env");
+        let new = dir.join("new");
+        let stale = dir.join("stale");
+        fs::write(&file, "old").unwrap();
+        let mut changes = vec![];
+        for path in [&file, &new, &stale] {
+            plan(
+                &mut changes,
+                path.clone(),
+                read_optional(path).unwrap(),
+                "updated".into(),
+            )
+            .unwrap();
+        }
+        fs::write(&stale, "external edit").unwrap();
+        assert!(apply(&changes).is_err());
+        assert_eq!(read_optional(&file).unwrap(), "old");
+        assert!(!new.exists());
+        assert_eq!(read_optional(&stale).unwrap(), "external edit");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_enable_preflights_peers_and_preserves_dependency_preferences() {
+        // Keep socket paths below the macOS limit.
+        let (base, dir, _) = crate::storage::tests::scenario_at(
+            Policy::Retain,
+            PathBuf::from("/tmp").join(generation()),
+        );
+        let wrapper = installer::managed().unwrap();
+        fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+        replace(&wrapper, "#!/bin/sh\necho sccache 0.23.0\n", 0o700).unwrap();
+        let mut runner = load(&dir).unwrap();
+        let id = identity(&dir, &runner).unwrap();
+        let peer = dir.with_file_name("peer");
+        fs::create_dir(&peer).unwrap();
+        runner.name = "peer".into();
+        save(&peer, &runner).unwrap();
+        write_json(&peer.join(".runner"),&serde_json::json!({"agentId":43,"agentName":"peer","gitHubUrl":"https://github.com/owner/project","workFolder":"_work"})).unwrap();
+        let other = identity(&peer, &runner).unwrap();
+        let save_all = || {
+            manage(
+                &dir,
+                &id,
+                Request::Save {
+                    compiler: true,
+                    dependencies: false,
+                    repository: true,
+                    limit: 4,
+                },
+            )
+        };
+        fs::write(peer.join(".env"), "RUSTC_WRAPPER=/custom").unwrap();
+        assert!(save_all().err().unwrap().contains("RUSTC_WRAPPER"));
+        assert!(!dir.join(".env").exists());
+        fs::write(peer.join(".env"), "KEEP=1\n").unwrap();
+        let lease = lifecycle_lock(43).unwrap();
+        assert!(save_all().is_err());
+        drop(lease);
+        manage(&peer, &other, save_deps(true)).unwrap();
+        let report = save_all().unwrap();
+        assert_eq!(report.configured, 2);
+        assert!(report.compiler && !report.dependencies);
+        let second = manage(&peer, &other, Request::Inspect).unwrap();
+        assert!(second.compiler && second.dependencies);
+        assert_eq!(second.limit, 4);
+        assert!(read_optional(&peer.join(".env"))
+            .unwrap()
+            .starts_with("KEEP=1\n"));
+        assert_eq!(save_all().unwrap().configured, 2);
         fs::remove_dir_all(base).unwrap();
     }
 
@@ -539,7 +701,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[ignore = "requires sccache on PATH"]
-    fn compiler_reuses_output_across_checkouts() {
+    pub(super) fn compiler_reuses_output_across_checkouts() {
+        let wrapper = binary().unwrap();
         let root = PathBuf::from("/tmp").join(generation());
         fs::create_dir(&root).unwrap();
         fs::write(root.join("cache.toml"), config(&root, 2).unwrap()).unwrap();
@@ -547,13 +710,7 @@ mod tests {
         let build = |name: &str| {
             let dir = root.join(name);
             fs::create_dir(&dir).unwrap();
-            let settings = block(
-                &dir,
-                &root,
-                true,
-                Some(text_path(&binary().unwrap()).unwrap()),
-            )
-            .unwrap();
+            let settings = block(&dir, &root, true, Some(text_path(&wrapper).unwrap())).unwrap();
             assert_eq!(
                 split_env(&dir, &root, &settings).unwrap(),
                 (true, true, String::new())

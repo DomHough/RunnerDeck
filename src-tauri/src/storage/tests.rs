@@ -6,7 +6,9 @@ fn status(state: &str, busy: bool) -> Result<Value> {
     .map_err(err)
 }
 pub(super) fn scenario(rule: Policy) -> (PathBuf, PathBuf, PathBuf) {
-    let base = env::temp_dir().join(generation());
+    scenario_at(rule, env::temp_dir().join(generation()))
+}
+pub(super) fn scenario_at(rule: Policy, base: PathBuf) -> (PathBuf, PathBuf, PathBuf) {
     TEST_ROOT.with(|r| *r.borrow_mut() = Some(base.clone()));
     let dir = location("owner/project", "build").unwrap();
     let path = dir.join("_work/project");

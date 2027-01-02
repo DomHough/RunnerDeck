@@ -5,6 +5,7 @@ type Report = {
   dependencies: boolean;
   compiler: boolean;
   available: boolean;
+  configured: number;
   limit: number;
   path: string;
   bytes: number | null;
@@ -21,12 +22,19 @@ export function BuildCache({
   const [report, setReport] = useState<Report>();
   const [dependencies, setDependencies] = useState(false);
   const [compiler, setCompiler] = useState(false);
+  const [repository, setRepository] = useState(false);
   const [limit, setLimit] = useState("10");
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState("");
   const [confirm, setConfirm] = useState(false);
   const [message, setMessage] = useState("");
   const run = async (action: "inspect" | "save" | "measure" | "clear") => {
-    setBusy(true);
+    setBusy(
+      action === "save"
+        ? compiler && !report?.available
+          ? "Installing sccache and saving settings…"
+          : "Saving cache settings…"
+        : "Checking cache…",
+    );
     setConfirm(false);
     setMessage("");
     try {
@@ -39,6 +47,7 @@ export function BuildCache({
                 action,
                 dependencies,
                 compiler,
+                ...(repository && compiler && { repository: true }),
                 limit: compiler ? Number(limit) : 10,
               }
             : { action },
@@ -49,13 +58,19 @@ export function BuildCache({
         setCompiler(result.compiler);
         setLimit(String(result.limit));
       }
-      if (action === "save")
-        setMessage("Saved. Changes apply on the next start.");
+      if (action === "save") {
+        setMessage(
+          repository
+            ? `Compiler caching enabled for ${result.configured} ${result.configured === 1 ? "runner" : "runners"} in ${runner.repo}. Changes apply on the next start.`
+            : "Saved. Changes apply on the next start.",
+        );
+        setRepository(false);
+      }
       if (action === "clear") setMessage("Shared cache cleared.");
     } catch (error) {
       setMessage(String(error));
     } finally {
-      setBusy(false);
+      setBusy("");
     }
   };
   const stats = report?.stats;
@@ -85,7 +100,7 @@ export function BuildCache({
               void run("save");
             }}
           >
-            <fieldset disabled={busy || runner.running}>
+            <fieldset disabled={!!busy || runner.running}>
               <label>
                 <input
                   type="checkbox"
@@ -98,41 +113,60 @@ export function BuildCache({
                 <input
                   type="checkbox"
                   checked={compiler}
-                  disabled={!report.available && !compiler}
-                  onChange={(e) => setCompiler(e.target.checked)}
+                  onChange={(e) => {
+                    setCompiler(e.target.checked);
+                    setRepository(false);
+                  }}
                 />{" "}
                 Share Rust compiler cache (sccache)
               </label>
               {!report.available && (
                 <span className="soft">
-                  Install sccache and reopen Storage to enable compiler caching.
+                  When you enable compiler caching, RunnerDeck will download
+                  sccache from GitHub, verify it and install it for your user
+                  account.
                 </span>
               )}
               {compiler && (
-                <div className="storage-controls">
+                <>
                   <label>
-                    Compiler limit{" "}
                     <input
-                      type="number"
-                      min="1"
-                      max="100000"
-                      required
-                      value={limit}
-                      onChange={(e) => setLimit(e.target.value)}
+                      type="checkbox"
+                      checked={repository}
+                      onChange={(e) => setRepository(e.target.checked)}
                     />{" "}
-                    GiB
+                    Enable compiler caching for all runners in {runner.repo}
                   </label>
-                  <span className="soft">
-                    Old entries are evicted automatically.
-                  </span>
-                </div>
+                  {repository && (
+                    <p className="soft">
+                      Stop all local runners in this repository first. Other
+                      runners keep their Cargo and npm settings.
+                    </p>
+                  )}
+                  <div className="storage-controls">
+                    <label>
+                      Compiler limit{" "}
+                      <input
+                        type="number"
+                        min="1"
+                        max="100000"
+                        required
+                        value={limit}
+                        onChange={(e) => setLimit(e.target.value)}
+                      />{" "}
+                      GiB
+                    </label>
+                    <span className="soft">
+                      Old entries are evicted automatically.
+                    </span>
+                  </div>
+                </>
               )}
               <div>
-                <button
-                  className="rd-btn rd-btn-secondary"
-                  disabled={compiler && !report.available}
-                >
-                  Save cache settings
+                <button className="rd-btn rd-btn-secondary">
+                  {compiler && !report.available
+                    ? "Install sccache and enable"
+                    : "Save cache settings"}
                 </button>
               </div>
             </fieldset>
@@ -168,7 +202,7 @@ export function BuildCache({
           <div className="storage-controls">
             <button
               className="rd-btn rd-btn-secondary"
-              disabled={busy}
+              disabled={!!busy}
               onClick={() => void run("measure")}
             >
               Measure shared cache
@@ -183,7 +217,7 @@ export function BuildCache({
             )}
             <button
               className="rd-btn rd-btn-secondary"
-              disabled={busy || runner.running}
+              disabled={!!busy || runner.running}
               onClick={() => (confirm ? void run("clear") : setConfirm(true))}
             >
               {confirm ? "Confirm clear" : "Clear shared cache"}
@@ -191,9 +225,7 @@ export function BuildCache({
           </div>
         </>
       )}
-      {(busy || message) && (
-        <p role="status">{busy ? "Checking cache…" : message}</p>
-      )}
+      {(busy || message) && <p role="status">{busy || message}</p>}
     </details>
   );
 }

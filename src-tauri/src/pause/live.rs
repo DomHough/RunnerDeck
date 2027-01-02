@@ -105,6 +105,7 @@ impl Probe {
             &self.dir,
             &row.identity,
             storage::cache::Request::Save {
+                repository: false,
                 dependencies: true,
                 compiler: false,
                 limit: 1,
