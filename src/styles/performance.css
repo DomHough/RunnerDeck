@@ -112,3 +112,13 @@
     grid-template-columns: repeat(2, 1fr);
   }
 }
+.perf-plan details {
+  margin-top: 12px;
+  overflow-x: auto;
+}
+.perf-plan summary {
+  cursor: pointer;
+}
+.perf-plan td:first-child {
+  width: auto;
+}

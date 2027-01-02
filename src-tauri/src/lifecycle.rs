@@ -9,6 +9,7 @@ pub(super) fn start(dir: &Path, runner: &mut Runner) -> Result<()> {
         return Err("Runner is not registered".into());
     }
     let expected = identity(dir, runner)?;
+    resources::prepare(dir, runner);
     if dir.join(".service").is_file() {
         if !service_running(dir) {
             #[cfg(any(windows, target_os = "linux"))]

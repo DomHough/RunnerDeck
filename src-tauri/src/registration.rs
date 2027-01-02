@@ -246,6 +246,7 @@ pub(super) fn register(input: Registration, owner: String) -> Result<RunnerView>
         extract_archive(&archive, &dir)?;
         verify(&dir, &expected)?;
         configure_runner(&dir, &runner, input.service)?;
+        resources::prepare(&dir, &runner);
         if input.service {
             if !cfg!(windows) {
                 set_service(&dir, &mut runner, true)?;
