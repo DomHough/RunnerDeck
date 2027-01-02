@@ -13,6 +13,7 @@ permissions:
 concurrency:
   group: runnerdeck-release
   cancel-in-progress: false
+  queue: max
 jobs:
   prepare:
     if: github.ref == 'refs/heads/main'
@@ -43,17 +44,8 @@ jobs:
           RELEASE_TAG: ${{ steps.release.outputs.tag_name }}
           RELEASE_SHA: ${{ steps.release.outputs.sha }}
           PRERELEASE: ${{ inputs.prerelease }}
-        run: |
-          if [[ "$RELEASE_CREATED" == true ]]; then
-            echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-            echo "channel=prod" >> "$GITHUB_OUTPUT"
-            echo "sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
-          elif [[ "$PRERELEASE" == true ]]; then
-            next=$(node -p 'const [a,b,c] = require("./package.json").version.split(".").map(Number); `${a}.${b}.${c+1}`')
-            echo "tag=v${next}-dev.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
-            echo "channel=dev" >> "$GITHUB_OUTPUT"
-            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          fi
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/release-channel.mjs
   validate:
     needs: prepare
     if: needs.prepare.outputs.tag != ''
