@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.2.0](https://github.com/DomHough/RunnerDeck/compare/v1.1.0...v1.2.0) (2027-01-02)
+
+
+### Features
+
+* add runner performance monitoring and reduce dashboard resource use ([#18](https://github.com/DomHough/RunnerDeck/issues/18)) ([7613af1](https://github.com/DomHough/RunnerDeck/commit/7613af1e898d8139e91b6e8a6b502f863830ef56))
+* add sccache installation to Settings and repository-wide cache controls ([#29](https://github.com/DomHough/RunnerDeck/issues/29)) ([2ce601a](https://github.com/DomHough/RunnerDeck/commit/2ce601ab6076594a885d1e26d44303e827004ed3))
+* chart machine and worker usage with job step history ([#24](https://github.com/DomHough/RunnerDeck/issues/24)) ([7dbd4cc](https://github.com/DomHough/RunnerDeck/commit/7dbd4cccf908be15d763b0449295190086f14be1))
+* install sccache on demand and enable compiler caching across a repository ([#28](https://github.com/DomHough/RunnerDeck/issues/28)) ([fc1ed2a](https://github.com/DomHough/RunnerDeck/commit/fc1ed2a97454e76883d3ac0a9c5898791eb77c46))
+* manage runner resources automatically without workflow changes ([#21](https://github.com/DomHough/RunnerDeck/issues/21)) ([3fed978](https://github.com/DomHough/RunnerDeck/commit/3fed9785879d8eda340a9869c873da07749005d7))
+* prioritize local jobs and open workflow runs from paginated queues ([#25](https://github.com/DomHough/RunnerDeck/issues/25)) ([f9e0cb5](https://github.com/DomHough/RunnerDeck/commit/f9e0cb53784e0433b77567dae5bf37aa00529692))
+* recover disconnected macOS runner services after RunnerDeck quits ([#20](https://github.com/DomHough/RunnerDeck/issues/20)) ([4e75847](https://github.com/DomHough/RunnerDeck/commit/4e75847831cbaf30bb9961e10652cce7e7741635))
+* restore global runner pause, timed resume and single-job supervision ([#26](https://github.com/DomHough/RunnerDeck/issues/26)) ([fe7f79b](https://github.com/DomHough/RunnerDeck/commit/fe7f79bd6837e9cbfe88b659993e7490d101e096))
+* share build caches across trusted runners for the same repository ([#23](https://github.com/DomHough/RunnerDeck/issues/23)) ([b9a3177](https://github.com/DomHough/RunnerDeck/commit/b9a3177a4841432d7209673041e00ac03d904669))
+
+
+### Bug Fixes
+
+* restore the running animation for active jobs ([#27](https://github.com/DomHough/RunnerDeck/issues/27)) ([02162c8](https://github.com/DomHough/RunnerDeck/commit/02162c86b310ff76f1f3d04198d43d579ad323a7))
+
 ## [1.1.0](https://github.com/DomHough/RunnerDeck/compare/v1.0.1...v1.1.0) (2026-12-29)
 
 
