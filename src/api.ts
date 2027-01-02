@@ -51,6 +51,10 @@ export type Runner = {
   current_link: JobLink | null;
   recent: Finished[];
   registered: boolean;
+  ephemeral?: boolean;
+  supervised?: boolean;
+  renewing?: boolean;
+  cycle_error?: string | null;
 };
 export type Snapshot = {
   revision?: string;
@@ -59,6 +63,7 @@ export type Snapshot = {
   runners: Runner[];
 };
 export type Registration = {
+  ephemeral?: boolean;
   repo: string;
   name: string;
   labels: string;
@@ -206,7 +211,13 @@ export async function copyText(text: string) {
 export { invoke };
 
 export type RunnerAction =
-  "start" | "stop" | "service" | "foreground" | "destroy";
+  | "start"
+  | "stop"
+  | "service"
+  | "foreground"
+  | "destroy"
+  | "once"
+  | "ephemeral";
 export type Interruption = {
   job: string | null;
   started: string | null;

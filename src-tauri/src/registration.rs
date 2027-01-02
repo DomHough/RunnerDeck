@@ -1,7 +1,14 @@
 //! Download, verify and configure the official GitHub runner.
 use super::*;
 
+#[cfg(test)]
+thread_local! {pub(crate) static LIVE_REGISTRATION: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};}
+
 fn token(repo: &str, kind: &str) -> Result<String> {
+    #[cfg(test)]
+    if TEST_ROOT.with(|r| r.borrow().is_some()) && !LIVE_REGISTRATION.with(|flag| flag.get()) {
+        return Ok("fixture-token".into());
+    }
     github::api(
         Method::POST,
         &format!("repos/{repo}/actions/runners/{kind}-token"),
@@ -29,7 +36,13 @@ pub(super) fn configure_runner(dir: &Path, runner: &Runner, service: bool) -> Re
     if !runner.labels.is_empty() {
         args.extend(["--labels", &runner.labels]);
     }
+    if runner.ephemeral {
+        args.push("--ephemeral");
+    }
     if cfg!(windows) && service {
+        if !runner.ephemeral {
+            cycle::service_env(dir)?;
+        }
         args.push("--runasservice");
     }
     script(dir, "config.sh", &args, Some(&registration))?;
@@ -146,6 +159,7 @@ impl Drop for SettingUp {
 }
 pub(super) fn register(input: Registration, owner: String) -> Result<RunnerView> {
     let _one_at_a_time = SETUP.lock().map_err(err)?;
+    let _gate = pause::allow_changes()?;
     let repo = input.repo.trim().to_owned();
     let name = input.name.trim().to_owned();
     let dir = location(&repo, &name)?;
@@ -231,6 +245,7 @@ pub(super) fn register(input: Registration, owner: String) -> Result<RunnerView>
     let mut runner = Runner {
         schema_version: 1,
         generation: owner,
+        ephemeral: input.ephemeral,
         repo,
         name,
         labels: input.labels.trim().to_owned(),
@@ -251,7 +266,11 @@ pub(super) fn register(input: Registration, owner: String) -> Result<RunnerView>
             if !cfg!(windows) {
                 set_service(&dir, &mut runner, true)?;
             }
-            start(&dir, &mut runner)?;
+            if service_running(&dir) {
+                cycle::arm(&dir, &mut runner, true)?;
+            } else {
+                start(&dir, &mut runner)?;
+            }
         }
         view(&dir, runner.clone())
     })();

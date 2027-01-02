@@ -57,6 +57,12 @@ Run the opt-in real runner lifecycle test against an administrator-accessible te
 RUNNERDECK_TEST_REPO=owner/repo cargo test --manifest-path src-tauri/Cargo.toml live_runner_lifecycle -- --ignored --nocapture
 ```
 
+### Live pause and resume
+
+On macOS, run `tests/live/run.sh` with Rust via rustup, Python 3, Node, npm and an authenticated GitHub CLI. The active GitHub account must own a dedicated private repository named `RunnerDeck-Live-Test`. Its only workflow must be an exact copy of [continuity.yml](tests/live/continuity.yml) at `.github/workflows/continuity.yml` on the default branch. Start with no registered runners. Keep write access restricted to trusted users because jobs execute on your machine.
+
+The script runs Keep registration and Re-register each job sequentially in separate temporary home directories. It pauses a busy foreground runner, checks that the next job stays queued, then resumes and lets a third job run automatically. It verifies GitHub runner IDs, local job history, workspace and tool files, and offline Cargo and npm cache reuse. It removes each test registration and leaves the repository available for reuse. If interrupted, check the test repository for the printed runner name and inspect the temporary folder before removing it.
+
 ## Commits and releases
 
 Use [Conventional Commits](https://www.conventionalcommits.org/) for every commit and PR title. For example, use `feat: add runner import` for a feature, `fix: preserve logs` for a fix or `feat!: change the configuration format` for a breaking change. Squash merge with the PR title. CI checks the titles and runs the frontend build and Rust tests on GitHub-hosted macOS (Apple Silicon and Intel), Windows and Ubuntu runners.

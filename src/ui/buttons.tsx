@@ -5,6 +5,7 @@ export const cx = (...names: (string | false | undefined)[]) =>
 
 // 16px grid, 1.5 stroke, square caps and mitred joins: the geometry of the >_ mark.
 const PATHS = {
+  pause: ["M5.5 3v10", "M10.5 3v10"],
   play: ["M5 3.5v9l7-4.5z"],
   stop: ["M4 4h8v8H4z"],
   plus: ["M8 3.5v9", "M3.5 8h9"],
@@ -82,6 +83,7 @@ export function Button({
       {...rest}
       className={cx(
         "rd-btn",
+        rest.className,
         `rd-btn-${variant}`,
         !!iconOnly && "rd-btn-only",
         small && "rd-btn-small",

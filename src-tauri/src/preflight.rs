@@ -8,7 +8,17 @@ pub(crate) struct Warning {
     busy: Option<bool>,
 }
 
-fn warning(history: Option<&jobs::History>, busy: Option<bool>) -> Option<Warning> {
+impl Warning {
+    pub fn pause_reason(&self) -> &'static str {
+        if self.busy == Some(true) || self.job.is_some() {
+            "Waiting for the current job to finish"
+        } else {
+            "Cannot verify idle status. Check GitHub access."
+        }
+    }
+}
+
+pub(crate) fn warning(history: Option<&jobs::History>, busy: Option<bool>) -> Option<Warning> {
     let job = history.and_then(|h| h.current.clone());
     if busy == Some(false) && job.is_none() {
         return None;
@@ -50,7 +60,8 @@ pub(crate) fn execute(
     let running = service_running(&dir) || foreground_running(&dir, &runner);
     // Windows needs both the labels and the job state from the same live registration.
     let conversion = cfg!(windows) && matches!(action, Action::Service | Action::Foreground);
-    let needs_status = action != Action::Start && (running || dir.join(".runner").is_file());
+    let needs_status = !matches!(action, Action::Start | Action::Once | Action::Ephemeral)
+        && (running || dir.join(".runner").is_file());
     let data = if conversion {
         Some(remote(&dir, &runner)?)
     } else if needs_status {

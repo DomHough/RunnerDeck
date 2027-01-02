@@ -163,6 +163,10 @@ fn view_with_status(
         foreground_running(dir, &runner)
     };
     let jobs = runner.counts.values().map(|c| c.jobs).sum();
+    let ticket = cycle::ticket(dir, &runner)?;
+    let renewing = ticket
+        .as_ref()
+        .is_some_and(|t| !dir.join(".runner").is_file() || (!running && t.pending(&runner)));
     let history = runner.history.unwrap_or_default();
     Ok(RunnerView {
         identity,
@@ -179,7 +183,11 @@ fn view_with_status(
         current_link: history.link.filter(|_| running),
         current_job: history.current.filter(|_| running),
         recent: history.recent,
-        registered: dir.join(".runner").is_file(),
+        registered: dir.join(".runner").is_file() || renewing,
+        supervised: ticket.is_some(),
+        ephemeral: runner.ephemeral,
+        renewing,
+        cycle_error: ticket.and_then(|t| t.error),
     })
 }
 pub(super) fn parse_id(id: &str) -> Result<PathBuf> {
@@ -222,6 +230,7 @@ pub(super) fn directories(path: &Path, issues: &mut Vec<String>) -> Result<Vec<P
 }
 
 struct Store {
+    require_fresh: bool,
     base: PathBuf,
 }
 impl Store {
@@ -239,10 +248,16 @@ impl Store {
         let slot = entry(dir)?;
         let _guard = match slot.operation.try_lock() {
             Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) if self.require_fresh => {
+                return Err("Runner is busy. Try again shortly.".into())
+            }
             Err(TryLockError::WouldBlock) => return Ok(slot.last.lock().map_err(err)?.clone()),
             Err(e) => return Err(err(e)),
         };
         let Some(_lease) = try_installation_lock(dir)? else {
+            if self.require_fresh {
+                return Err("Installation is busy. Try again shortly.".into());
+            }
             return Ok(slot.last.lock().map_err(err)?.clone());
         };
         *slot.last.lock().map_err(err)? = None;
@@ -327,7 +342,18 @@ fn file_name(path: &Path) -> Result<&str> {
 }
 
 pub(super) fn discover() -> Result<Snapshot> {
-    Store { base: root()? }.scan()
+    Store {
+        require_fresh: false,
+        base: root()?,
+    }
+    .scan()
+}
+pub(super) fn discover_for_pause() -> Result<Snapshot> {
+    Store {
+        require_fresh: true,
+        base: root()?,
+    }
+    .scan()
 }
 
 #[cfg(test)]
@@ -351,6 +377,7 @@ mod tests {
     #[test]
     fn damaged_and_busy_siblings_do_not_block_healthy_runners() {
         let store = Store {
+            require_fresh: false,
             base: env::temp_dir().join(generation()),
         };
         let good = store.base.join("org/repo/one");

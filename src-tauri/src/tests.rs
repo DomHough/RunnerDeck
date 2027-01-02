@@ -123,6 +123,7 @@ fn live_runner_lifecycle() {
                 repo,
                 name,
                 labels: "runnerdeck-smoke".into(),
+                ephemeral: false,
                 service: false,
                 more_copies: false,
             },

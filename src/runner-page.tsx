@@ -11,9 +11,17 @@ import {
 import { Activity } from "./activity";
 import { Console } from "./runner-output";
 import { canRun, LabelChips, LabelPicker, useWorkflows } from "./labels";
-import { MODES } from "./new-runner";
+import { MODES, REGISTRATIONS } from "./new-runner";
 import type { Theme } from "./theme";
-import { Banner, Button, CopyButton, JobTape, Segmented, Status } from "./ui";
+import {
+  Banner,
+  Button,
+  Dialog,
+  CopyButton,
+  JobTape,
+  Segmented,
+  Status,
+} from "./ui";
 
 export function RunnerPage({
   runner,
@@ -45,7 +53,7 @@ export function RunnerPage({
   /** What is changing on this runner. */
   action: string;
   notice: React.ReactNode;
-  onToggle: (action: "start" | "stop") => void;
+  onToggle: (action: "start" | "stop" | "ephemeral" | "once") => void;
   onMode: (service: boolean) => void;
   onRemove: () => void;
   onDuplicate: () => void;
@@ -54,6 +62,7 @@ export function RunnerPage({
   onSignIn: () => void;
   onError: (error: string) => void;
 }) {
+  const [changing, setChanging] = useState<string>();
   const [storage, setStorage] = useState("");
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState("");
@@ -143,7 +152,40 @@ export function RunnerPage({
           )}
         </div>
       </header>
-      {state === "disconnected" && (
+      {runner.cycle_error && (
+        <Banner tone="fail" title="Couldn’t start the next listener">
+          {runner.cycle_error} Check GitHub access and choose Start to retry.
+        </Banner>
+      )}
+      {runner.renewing && !runner.cycle_error && (
+        <p role="status" className="small soft">
+          Between jobs · The next listener will start when enabled and unpaused.
+        </p>
+      )}
+      {runner.running && runner.supervised === false && (
+        <p className="small soft">
+          Stop and start this runner once to enable single-job listeners.
+        </p>
+      )}
+      {changing === runner.identity && (
+        <Dialog
+          title="Change how this runner registers?"
+          busy={busy}
+          danger={false}
+          confirm="Save preference"
+          onCancel={() => setChanging(undefined)}
+          onConfirm={() => {
+            setChanging(undefined);
+            onToggle(runner.ephemeral ? "once" : "ephemeral");
+          }}
+        >
+          On the next start RunnerDeck will replace this GitHub registration.
+          The local history, workspace and caches stay in place.{" "}
+          {!runner.ephemeral &&
+            "Each job will require a new GitHub registration and ongoing admin access. Only run trusted jobs."}
+        </Dialog>
+      )}
+      {state === "disconnected" && !runner.renewing && (
         <p role="status">
           The service exited. RunnerDeck will retry automatically. Choose Stop
           to prevent retries.
@@ -159,73 +201,99 @@ export function RunnerPage({
           again.
         </Banner>
       ) : (
-        <div className="facts">
-          <section>
-            <h2 className="label">Starts</h2>
-            <Segmented
-              label="Starts"
-              options={MODES}
-              value={runner.service ? "service" : "foreground"}
-              disabled={busy}
-              onChange={(mode) => onMode(mode === "service")}
-            />
-            <p className="small soft" role="status">
-              {action === "service" || action === "foreground"
-                ? "Changing how it starts…"
-                : startHint(platform, runner.service)}
-            </p>
-          </section>
-          <section>
-            <h2 className="label">
-              <span className="ink">{runner.jobs}</span>{" "}
-              {runner.jobs === 1 ? "job" : "jobs"} completed
-            </h2>
-            <JobTape jobs={runner.recent.slice(-24)} total={runner.jobs} />
-          </section>
-          <section>
-            <h2 className="label">Labels</h2>
-            <LabelChips
-              machine={defaults}
-              labels={labels}
-              disabled={busy}
-              onRemove={signedIn ? onRemoveLabel : onSignIn}
-            >
-              {!adding && (
-                <Button
-                  variant="quiet"
-                  small
-                  icon="plus"
-                  disabled={busy}
-                  onClick={() => (signedIn ? setAdding(true) : onSignIn())}
-                >
-                  Add
-                </Button>
-              )}
-            </LabelChips>
-            {able && <p className="small soft">{able}</p>}
-            {adding && signedIn && (
-              <LabelPicker
-                repo={runner.repo}
-                workflows={workflows}
-                verified={!!remote.defaults}
-                machine={defaults}
-                labels={labels}
-                others={others}
+        <>
+          <div className="row gap-2">
+            <span className="small soft">After each job</span>
+            {runner.running ? (
+              <strong className="small">
+                {runner.ephemeral
+                  ? "Re-register each job"
+                  : "Keep registration"}
+              </strong>
+            ) : (
+              <Segmented
+                label="After each job"
+                options={REGISTRATIONS}
+                value={runner.ephemeral ? "ephemeral" : "once"}
                 disabled={busy}
-                draft={draft}
-                onDraft={setDraft}
-                onAdd={async (text) => {
-                  if ((await onAddLabel(text)) && text === draft) setDraft("");
-                }}
-                onRemove={onRemoveLabel}
-                onDone={() => {
-                  setAdding(false);
-                  setDraft("");
+                onChange={(mode) => {
+                  if ((mode === "ephemeral") !== !!runner.ephemeral) {
+                    if (!signedIn) onSignIn();
+                    else setChanging(runner.identity);
+                  }
                 }}
               />
             )}
-          </section>
-        </div>
+          </div>
+          <div className="facts">
+            <section>
+              <h2 className="label">Starts</h2>
+              <Segmented
+                label="Starts"
+                options={MODES}
+                value={runner.service ? "service" : "foreground"}
+                disabled={busy}
+                onChange={(mode) => onMode(mode === "service")}
+              />
+              <p className="small soft" role="status">
+                {action === "service" || action === "foreground"
+                  ? "Changing how it starts…"
+                  : startHint(platform, runner.service)}
+              </p>
+            </section>
+            <section>
+              <h2 className="label">
+                <span className="ink">{runner.jobs}</span>{" "}
+                {runner.jobs === 1 ? "job" : "jobs"} completed
+              </h2>
+              <JobTape jobs={runner.recent.slice(-24)} total={runner.jobs} />
+            </section>
+            <section>
+              <h2 className="label">Labels</h2>
+              <LabelChips
+                machine={defaults}
+                labels={labels}
+                disabled={busy}
+                onRemove={signedIn ? onRemoveLabel : onSignIn}
+              >
+                {!adding && (
+                  <Button
+                    variant="quiet"
+                    small
+                    icon="plus"
+                    disabled={busy}
+                    onClick={() => (signedIn ? setAdding(true) : onSignIn())}
+                  >
+                    Add
+                  </Button>
+                )}
+              </LabelChips>
+              {able && <p className="small soft">{able}</p>}
+              {adding && signedIn && (
+                <LabelPicker
+                  repo={runner.repo}
+                  workflows={workflows}
+                  verified={!!remote.defaults}
+                  machine={defaults}
+                  labels={labels}
+                  others={others}
+                  disabled={busy}
+                  draft={draft}
+                  onDraft={setDraft}
+                  onAdd={async (text) => {
+                    if ((await onAddLabel(text)) && text === draft)
+                      setDraft("");
+                  }}
+                  onRemove={onRemoveLabel}
+                  onDone={() => {
+                    setAdding(false);
+                    setDraft("");
+                  }}
+                />
+              )}
+            </section>
+          </div>
+        </>
       )}
       {runner.registered ? (
         <Activity

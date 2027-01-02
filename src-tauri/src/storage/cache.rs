@@ -347,7 +347,7 @@ fn clear(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn manage(dir: &Path, expected: &str, request: Request) -> Result<Report> {
+pub(crate) fn manage(dir: &Path, expected: &str, request: Request) -> Result<Report> {
     let agent = target(dir, expected)?;
     let runner = verify(dir, expected)?;
     let root = cache_path(&runner.repo)?;

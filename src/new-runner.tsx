@@ -16,6 +16,10 @@ import {
 } from "./labels";
 import { Button, Icon, Segmented, TextField } from "./ui";
 
+export const REGISTRATIONS = [
+  { value: "once" as const, label: "Keep registration" },
+  { value: "ephemeral" as const, label: "Re-register each job" },
+];
 export const MODES = [
   { value: "foreground" as const, label: "Manually" },
   { value: "service" as const, label: "Automatically" },
@@ -291,6 +295,7 @@ export type Prefill = {
   count?: number;
   labels?: string[];
   service?: boolean;
+  ephemeral?: boolean;
 };
 
 export function NewRunner({
@@ -320,6 +325,7 @@ export function NewRunner({
   const [draft, setDraft] = useState("");
   // A Windows service needs administrator rights, so it isn't the default there.
   const [service, setService] = useState(prefill?.service);
+  const [ephemeral, setEphemeral] = useState(prefill?.ephemeral ?? false);
   const asService = service ?? platform !== "windows";
   const workflows = useWorkflows(repo, true);
   const suggested = nextName(repo, used);
@@ -358,6 +364,7 @@ export function NewRunner({
               names,
               labels: all.join(","),
               service: asService,
+              ephemeral,
             });
           }}
         >
@@ -453,6 +460,20 @@ export function NewRunner({
             />
             <span className="small soft">{startHint(platform, asService)}</span>
           </div>
+          <section className="stack gap-2">
+            <h2 className="label">After each job</h2>
+            <Segmented
+              label="After each job"
+              options={REGISTRATIONS}
+              value={ephemeral ? "ephemeral" : "once"}
+              onChange={(value) => setEphemeral(value === "ephemeral")}
+            />
+            <p className="small soft">
+              {ephemeral
+                ? "GitHub removes the registration. RunnerDeck needs GitHub admin access to renew it. The workspace and caches are reused, so only run trusted jobs."
+                : "A fresh listener reuses the same GitHub runner ID, workspace and caches. Both modes keep runner history and wait while paused."}
+            </p>
+          </section>
           <div className="row gap-2">
             <Button
               type="submit"

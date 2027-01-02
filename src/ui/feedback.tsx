@@ -49,6 +49,7 @@ export function Dialog({
   children,
   cancel = "Cancel",
   confirm,
+  danger = true,
   busy,
   disabled,
   onCancel,
@@ -58,6 +59,7 @@ export function Dialog({
   children: React.ReactNode;
   cancel?: string;
   confirm: string;
+  danger?: boolean;
   busy: boolean;
   disabled?: boolean;
   onCancel: () => void;
@@ -96,7 +98,7 @@ export function Dialog({
           </Button>
           <Button
             type="submit"
-            variant="danger-solid"
+            variant={danger ? "danger-solid" : "primary"}
             disabled={disabled}
             busy={busy}
           >

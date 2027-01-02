@@ -790,6 +790,47 @@ it("pages and folds the global and repository queues", async () => {
   }
 });
 
+it("confirms a change to ephemeral registration for a stopped runner", async () => {
+  runners = [{ ...runner, running: false }];
+  render(<App />);
+  await tick();
+  const option = screen.getByRole("button", { name: "Re-register each job" });
+  fireEvent.click(option);
+  expect(screen.getByRole("dialog").textContent).toContain(
+    "ongoing admin access",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(call.mock.calls.some(([cmd]) => cmd === "runner_action")).toBe(false);
+  fireEvent.click(option);
+  fireEvent.click(screen.getByRole("button", { name: "Save preference" }));
+  await tick();
+  expect(call).toHaveBeenCalledWith(
+    "runner_action",
+    expect.objectContaining({
+      id: runner.id,
+      identity: runner.identity,
+      action: "ephemeral",
+    }),
+  );
+});
+it("keeps the ephemeral choice across a batch", async () => {
+  const { result } = renderHook(() => useInstalls(async () => {}, vi.fn()));
+  act(() =>
+    result.current.add({
+      repo: "a/b",
+      names: ["first", "second"],
+      ephemeral: true,
+      service: false,
+      labels: "build",
+    }),
+  );
+  await tick();
+  const calls = call.mock.calls.filter(([cmd]) => cmd === "register_runner");
+  expect(calls).toHaveLength(2);
+  for (const [, args] of calls)
+    expect(args).toMatchObject({ input: { ephemeral: true } });
+});
+
 it("filters shared local positions by repo, even for identical runner names", async () => {
   const answer = call.getMockImplementation()!;
   const tasks = [null, "c/d", "A/B"].map((repo, slot) => ({

@@ -103,7 +103,8 @@ Some distributions need [FUSE support for AppImages](https://docs.appimage.org/u
 2. **Choose a repository.** Select **New runner**, search for a repository you administer and keep the suggested name or enter your own. Start with **How many** set to **1**.
 3. **Add a label.** For the example below, type `runnerdeck-demo` and select **Add**. GitHub supplies `self-hosted`, the operating system and the CPU architecture automatically. Only add labels for capabilities the machine actually has.
 4. **Choose when it starts.** Select **Manually** for a first test. **Automatically** starts the runner after setup and again at login on macOS and Linux, or at system startup on Windows.
-5. Select **Register runner**. Keep RunnerDeck open while it downloads and verifies the runner package. For a manual runner, select **Start** once setup finishes. **Waiting for jobs** means it’s ready.
+5. Under **After each job**, choose **Keep registration** or **Re-register each job**.
+6. Select **Register runner**. Keep RunnerDeck open while it downloads and verifies the runner package. For a manual runner, select **Start** once setup finishes. **Waiting for jobs** means it’s ready.
 
 ![New runner form showing a repository, numbered name, runner count, labels requested by workflows and startup options](docs/images/setup.png)
 
@@ -137,11 +138,34 @@ On GitHub, open **Actions → RunnerDeck demo → Run workflow**. Select the def
 | Inspect a build | Select a runner. **Job** shows steps, **History** lists its last 100 jobs and **Runner output** shows local runner logs. **Open in GitHub** opens the job online. |
 | Compare workflows | Select a repository name in the sidebar to see local job counts, typical wait times, failures and which runners match each workflow. |
 | Run more jobs at once | Select **Duplicate** to reuse a runner’s settings, or set **How many** to create up to 10 runners. Each has its own workspace and shares the computer’s resources. |
-| Pause work | Wait for the current job to finish, then select **Stop**. Closing RunnerDeck or signing out can leave runners running. Changing startup mode can interrupt a job. |
+| Pause work | Select **Pause all runners** in the sidebar or tray. For one runner, wait for its job to finish and select **Stop**. |
 | Remove a runner | Select **Remove** and type its name to confirm. This unregisters the runner and deletes its local installation, history and job workspace. Back up anything you need first. |
 | Update the app | Open **Settings → Update and restart** when an update is available. Stable releases are the default. Update checks work without signing in. |
 
 Runner folders live under `~/runners/owner/repo/runner-name` on macOS and Linux, or `%USERPROFILE%\runners\owner\repo\runner-name` on Windows. RunnerDeck can discover existing standard runners in this layout when their registered repository and name match. Stop externally launched foreground runners before adopting them.
+
+### One job per listener
+
+When you register a runner, duplicate one or open a stopped runner, choose **After each job**. To change an existing registration, save the preference while the runner is stopped and select **Start**. RunnerDeck verifies the old registration is offline before replacing it. Existing listeners keep their launch options until you stop and start them through the updated app.
+
+| Choice | What happens after a job |
+| --- | --- |
+| **Keep registration** (default) | RunnerDeck starts a fresh listener with the same GitHub ID. It uses the [runner’s single-job flag](https://github.com/actions/runner/blob/main/src/Runner.Listener/Runner.cs) (`--once`, or `ACTIONS_RUNNER_INPUT_ONCE=true` for services). GitHub has announced plans to deprecate this flag. |
+| **Re-register each job** | GitHub [removes the ephemeral registration](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#ephemeral-runners-for-autoscaling) after one job. RunnerDeck requests a fresh registration token and configures the same installation with `--ephemeral`, the same name and saved custom labels. Stay signed in with repository admin access. Renewal failures appear on the runner page and automatic retries wait 30 seconds. |
+
+Both modes reuse the runner folder, local history, `_work`, tools and configured caches. Existing workspace cleanup policies and workflow steps can still delete files. Select **Keep files** to retain workspaces. Only run trusted workflows. A fresh GitHub ID does not isolate jobs from previous files or modifications to runner scripts.
+
+A background helper continues checking for completed jobs after you quit. For automatic runners a login entry also starts the helper when you sign in to the computer. Keep RunnerDeck at its original path. Native service controls may require an elevated session. An explicit **Stop** cancels the next launch. If the listener exits without a recorded completion, inspect its output before restarting.
+
+### Pause all runners
+
+Choose **15 minutes**, **30 minutes**, **1 hour**, **2 hours**, a custom number of minutes or **Until I resume**. The timer starts when you confirm. The amber banner shows pending runners and lets you extend the deadline or resume early. The pause covers all registered runners managed by this user on this computer. Jobs on other machines and GitHub’s queue are unaffected.
+
+Pausing blocks the next listener launch. Busy single-job listeners finish their job and exit. For idle listeners RunnerDeck checks local logs and GitHub before sending a stop. A job can still arrive during this check, and older listeners started without single-job mode may pick up another job. If GitHub is unavailable, check the pending list and sign in again if needed. **Stop immediately** can cancel jobs and lose unfinished work. Resuming starts only previously running listeners. Interrupted jobs need to be rerun separately.
+
+RunnerDeck saves the pause, temporarily disables automatic startup for managed services and restores their settings on resume. Resume before registering, starting, removing or changing the startup mode of individual runners. Closing the window during a pause keeps the tray available where supported. Quitting during a timed pause leaves a background timer. A login entry checks the pause after reboot and stays installed while supervising automatic runners. If the deadline passes while the computer is off, restoration starts at your next login or when you reopen RunnerDeck. Keep the app at its original path. Windows services may require reopening RunnerDeck as Administrator, and Linux system services may prompt for authorization. Check the banner for failures before assuming every runner has stopped or restarted.
+
+### Individual runner status
 
 Local process state and GitHub availability appear separately. RunnerDeck checks the selected registration on job transitions, on focus, when opening Storage and every 30 seconds while visible and signed in. Results expire after 45 seconds. Before stopping, changing startup mode or removing a runner, RunnerDeck checks again. A busy job blocks the action. If status is unavailable, you must explicitly confirm that you want to proceed. Windows mode changes also need the current labels. A new job can start after a check.
 
@@ -197,7 +221,7 @@ Open **Storage** on the selected runner’s page to measure local files. Sizes a
 
 **Clean workspace** asks for confirmation before permanently removing the entire `_work/<repository>` directory, including checkouts, ignored files and local edits. Registration, runner binaries, logs, tool caches and downloaded actions stay in place. Only standard `_work` installations are supported.
 
-Choose a default under **Settings → Default workspace cleanup**. Each runner can inherit it or save a separate policy under **Storage**. Overrides follow the GitHub registration ID. Re-registering a runner gives it the default policy.
+Choose a default under **Settings → Default workspace cleanup**. Each runner can inherit it or save a separate policy under **Storage**. RunnerDeck carries the override to the new GitHub ID during managed job renewals and changes between the two registration modes. An independently replaced registration starts with the default policy.
 
 - **Keep files** is the initial default.
 - **After each job** clears the workspace in the completion hook. Without a hook it waits until the runner stops and the completed job count exceeds the count at the last cleanup. Existing completed jobs count on first use.
@@ -219,7 +243,7 @@ Stop all participating runners before changing the compiler limit or confirming 
 
 In **Storage**, choose **After each job** or **Workspace over**, save the policy and select **Enable hook**. Restart the runner once after its current job finishes. The hook takes effect on the next listener start. Changing the policy thereafter needs no restart. **Disable hook** removes the setting and leaves an inactive script for any listener still using the old path. Restart to unload it.
 
-RunnerDeck adds `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` to the runner’s `.env` and preserves other entries. RunnerDeck leaves third-party hooks untouched. The desktop scheduler can still clean a stopped runner with a third-party hook. The script invokes the RunnerDeck executable directly, so keep it at the same path and run the service as the user who configured it. The desktop window can stay closed. Reconfigure the hook after moving the executable or re-registering the runner.
+RunnerDeck adds `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` to the runner’s `.env` and preserves other entries. RunnerDeck leaves third-party hooks untouched. The desktop scheduler can still clean a stopped runner with a third-party hook. The script invokes the RunnerDeck executable directly, so keep it at the same path and run the service as the user who configured it. The desktop window can stay closed. RunnerDeck updates its completion hook during managed renewals. Reconfigure it after moving the executable or manually replacing the registration.
 
 GitHub [runs the completion script synchronously](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/run-scripts) after workflow steps and before finishing the job. RunnerDeck verifies the calling worker and registration, moves the repository workspace aside, and waits for deletion to finish before returning. Cleanup time counts toward the job. A failed helper prints a warning and returns without changing the workflow result. Forced cancellation or a filesystem error can leave a detached `.runnerdeck-clean-*` directory. Inspect it while stopped. If the worker never reaches the hook, no cleanup occurs on that run.
 

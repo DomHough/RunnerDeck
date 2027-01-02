@@ -299,3 +299,27 @@ pub fn handle_cli() {
     }
     std::process::exit(0)
 }
+
+pub(super) fn rebind(dir: &Path, old: u64, new: u64) -> Result<()> {
+    if !managed(dir)? {
+        return Ok(());
+    }
+    let runner = load(dir)?;
+    check_registration(dir, &runner, new)?;
+    let id = format!("{}/{}", runner.repo, runner.name);
+    let path = dir.join(SCRIPT);
+    let body = read_optional(&path)?;
+    let previous = format!("'{id}' {old} ");
+    let next = format!("'{id}' {new} ");
+    if body.contains(&next) {
+        return Ok(());
+    }
+    if !body.contains(&previous) {
+        return Err("Completion hook registration changed".into());
+    }
+    replace(
+        &path,
+        &script(dir, &id, new, &env::current_exe().map_err(err)?)?,
+        0o700,
+    )
+}
