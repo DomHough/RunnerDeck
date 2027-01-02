@@ -10,6 +10,7 @@ import {
 } from "@testing-library/react";
 import { invoke, type Runner } from "../src/api";
 import { App } from "../src/app";
+import { BuildCache } from "../src/build-cache";
 import { useUpdates } from "../src/updates";
 import { useWorkflows } from "../src/labels";
 import { Session, createSession } from "../src/session";
@@ -683,4 +684,48 @@ it("opts into recovery after quitting from macOS settings", async () => {
   await tick();
   expect(call).toHaveBeenCalledWith("background_recovery", { enabled: true });
   expect(toggle.getAttribute("aria-checked")).toBe("true");
+});
+
+it("opts a stopped runner into shared caching and confirms repository cleanup", async () => {
+  const cache = {
+    dependencies: false,
+    compiler: false,
+    available: true,
+    limit: 10,
+    path: "/cache",
+    bytes: null,
+    stats: null,
+  };
+  call.mockResolvedValue(cache);
+  render(<BuildCache runner={{ ...runner, running: false }} size={String} />);
+  const details = screen.getByText("Shared build cache").closest("details")!;
+  details.open = true;
+  fireEvent(details, new Event("toggle"));
+  await tick();
+  fireEvent.click(screen.getByLabelText("Share Cargo home and npm cache"));
+  fireEvent.click(screen.getByLabelText(/Share Rust compiler/));
+  fireEvent.change(screen.getByLabelText(/Compiler limit/), {
+    target: { value: "4" },
+  });
+  fireEvent.click(screen.getByText("Save cache settings"));
+  await tick();
+  const target = { id: runner.id, expected: runner.identity };
+  expect(call).toHaveBeenCalledWith("build_cache", {
+    ...target,
+    request: { action: "save", dependencies: true, compiler: true, limit: 4 },
+  });
+  call.mockResolvedValueOnce({
+    ...cache,
+    bytes: 1024,
+    stats: { hits: 3, misses: 1 },
+  });
+  fireEvent.click(screen.getByText("Measure shared cache"));
+  await tick();
+  expect(screen.getByText(/75% hits/)).toBeTruthy();
+  fireEvent.click(screen.getByText("Clear shared cache"));
+  const clear = { ...target, request: { action: "clear" } };
+  expect(call).not.toHaveBeenCalledWith("build_cache", clear);
+  fireEvent.click(screen.getByText("Confirm clear"));
+  await tick();
+  expect(call).toHaveBeenCalledWith("build_cache", clear);
 });

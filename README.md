@@ -198,6 +198,17 @@ Choose a default under **Settings → Default workspace cleanup**. Each runner c
 - **After inactivity** waits for the specified hours since the latest workspace or worker log modification.
 - **Workspace over** clears the workspace when its logical size exceeds the specified GiB threshold.
 
+### Shared build cache
+
+Stop a runner, open **Storage → Shared build cache**, select the caches to share and choose **Save cache settings**. Repeat for each trusted runner of the same repository on this machine, then start them. Sharing is off by default. RunnerDeck adds a managed block to each installation’s `.env` and refuses conflicting settings. Jobs can override environment variables. Container jobs need access to the host paths and tools.
+
+- **Cargo home and npm cache** sets `CARGO_HOME` and `npm_config_cache`. The fresh Cargo home has its own configuration, installed tools and credentials. Only share between jobs you trust with each other’s files. Avoid storing credentials there.
+- **Rust compiler cache** requires [sccache](https://github.com/mozilla/sccache) 0.23.0 or later on the app’s PATH, in `~/.cargo/bin` or in a standard macOS Homebrew bin directory. RunnerDeck sets an absolute `RUSTC_WRAPPER`, a repository-specific server address and a common disk configuration. The compiler cache evicts old entries at a configurable limit (10 GiB by default). This limit excludes Cargo and npm. Incremental crates and linking can still require local work. Check [sccache’s Rust caveats](https://github.com/mozilla/sccache/blob/main/docs/Rust.md) for builds that embed absolute paths.
+
+**Measure shared cache** shows logical storage under `~/.runnerdeck-cache/<repository hash>` and the running compiler server’s hits and misses as a hit rate and avoided compilation count. Server statistics reset on exit. Each runner keeps its checkout, `target` and `node_modules`. Workspace cleanup and disabling sharing leave the cache intact.
+
+Stop all participating runners before changing the compiler limit or confirming **Clear shared cache**. Clearing removes Cargo registry and Git downloads, npm’s content cache and the compiler entries. It preserves configuration, Cargo credentials, installed tools and workspaces. The shared directory is scoped by GitHub owner and repository name. Clear it before reusing a repository name for unrelated work.
+
 ### Always-on services
 
 In **Storage**, choose **After each job** or **Workspace over**, save the policy and select **Enable hook**. Restart the runner once after its current job finishes. The hook takes effect on the next listener start. Changing the policy thereafter needs no restart. **Disable hook** removes the setting and leaves an inactive script for any listener still using the old path. Restart to unload it.
