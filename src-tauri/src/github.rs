@@ -524,13 +524,18 @@ fn failed_credential_deletion_does_not_restore_session() {
 #[cfg(test)]
 pub fn set_test_token() {
     if let Ok(token) = std::env::var("RUNNERDECK_TEST_TOKEN") {
-        SESSION_TOKEN.lock().unwrap().connect(Credentials {
-            access_token: token,
-            refresh_token: None,
-            expires_at: None,
-            client_id: String::new(),
-        });
+        use_test_token(token);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn use_test_token(token: String) {
+    SESSION_TOKEN.lock().unwrap().connect(Credentials {
+        access_token: token,
+        refresh_token: None,
+        expires_at: None,
+        client_id: String::new(),
+    });
 }
 
 /// Fetch only numeric asset IDs from RunnerDeck's own public repository.

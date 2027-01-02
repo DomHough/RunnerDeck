@@ -73,6 +73,17 @@ try {
       invoke: async (cmd, args) => {
         const m = window.model;
         switch (cmd) {
+          case "global_pause":
+            if (args.request === "pause") {
+              m.pause = {
+                until: Math.floor(Date.now() / 1000) + args.minutes * 60,
+                targets: [],
+                resuming: false,
+                immediate: false,
+              };
+            }
+            if (args.request === "resume") m.pause = null;
+            return m.pause ?? null;
           case "snapshot": {
             const revision = JSON.stringify(runner);
             if (args?.known === revision) return null;
@@ -297,6 +308,16 @@ try {
     ),
     false,
   );
+  await btn("Pause all runners").click();
+  await p.getByLabel("Pause for").selectOption("15");
+  await btn("Pause runners").click();
+  await text("All runners paused").waitFor();
+  await btn("Resume all runners").waitFor();
+  await p.setViewportSize({ width: 900, height: 620 });
+  assert.ok(await p.evaluate(() => document.body.scrollWidth <= innerWidth));
+  await btn("Resume now").click();
+  await btn("Pause all runners").waitFor();
+  await p.setViewportSize({ width: 1250, height: 820 });
   await btn("Add").click();
   await btn("Add label docker").waitFor();
   await p.locator("summary").filter({ hasText: "Workflow sources" }).click();
@@ -563,6 +584,9 @@ try {
     expected: null,
     value: { limit: 10 },
   });
+  await p
+    .getByText(/Runners and active jobs keep running while RunnerDeck restarts/)
+    .waitFor();
   await btn("Update and restart").click();
   await p.getByText(/Mock download failed/).waitFor();
   assert.equal((await model()).update, "1.2.3");

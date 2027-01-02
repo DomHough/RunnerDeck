@@ -83,7 +83,7 @@ export function useInstalls(
         const owner = owners.current.get(id) ?? crypto.randomUUID();
         owners.current.set(id, owner);
         await setUp(
-          { repo, name, labels, service },
+          { repo, name, labels, service, ephemeral: batch.ephemeral },
           owner,
           left > 1,
           retried.current.delete(id),

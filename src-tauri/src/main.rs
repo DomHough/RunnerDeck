@@ -4,6 +4,7 @@ mod activity;
 mod concurrency;
 #[cfg(any(windows, test))]
 mod conversion;
+mod cycle;
 mod github;
 mod history;
 mod identity;
@@ -11,6 +12,7 @@ mod jobs;
 mod labels;
 mod lifecycle;
 mod logs;
+mod pause;
 mod preflight;
 #[cfg(target_os = "macos")]
 mod recovery;
@@ -78,6 +80,10 @@ struct Runner {
     #[serde(default)]
     pid: Option<u32>,
     #[serde(default)]
+    ephemeral: bool,
+    #[serde(default)]
+    registration_change: Option<u64>,
+    #[serde(default)]
     counts: BTreeMap<String, LogCount>,
     #[serde(default)]
     history: Option<jobs::History>,
@@ -99,9 +105,15 @@ struct RunnerView {
     current_link: Option<activity::Link>,
     recent: Vec<jobs::Finished>,
     registered: bool,
+    ephemeral: bool,
+    supervised: bool,
+    renewing: bool,
+    cycle_error: Option<String>,
 }
 #[derive(Deserialize)]
 struct Registration {
+    #[serde(default)]
+    ephemeral: bool,
     repo: String,
     name: String,
     labels: String,
@@ -145,6 +157,10 @@ fn root() -> Result<PathBuf> {
     Ok(home()?.join("runners"))
 }
 fn state_dir() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = TEST_ROOT.with(|r| r.borrow().clone()) {
+        return Ok(root.join(".app"));
+    }
     Ok(dirs::data_dir()
         .ok_or("User data directory is unavailable")?
         .join("dev.runnerdeck.app"))
@@ -357,8 +373,11 @@ async fn runner_action(
     identity: String,
     accepted: Option<preflight::Warning>,
 ) -> Result<Option<preflight::Warning>> {
-    background(move || with_runner(&id, || preflight::execute(&id, action, &identity, accepted)))
-        .await
+    background(move || {
+        let _gate = pause::allow_changes()?;
+        with_runner(&id, || preflight::execute(&id, action, &identity, accepted))
+    })
+    .await
 }
 #[tauri::command]
 async fn logs(
@@ -464,6 +483,7 @@ fn platform_name() -> String {
     env::consts::OS.into()
 }
 fn main() {
+    pause::handle_cli();
     resources::handle_cli();
     #[cfg(target_os = "macos")]
     recovery::handle_cli();
@@ -473,7 +493,9 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(performance::monitor())
+        .setup(pause::setup)
         .invoke_handler(tauri::generate_handler![
+            pause::global_pause,
             #[cfg(target_os = "macos")]
             recovery::background_recovery,
             snapshot,
@@ -521,8 +543,13 @@ fn main() {
             open_device_login,
             platform_name
         ])
-        .run(tauri::generate_context!())
-        .expect("RunnerDeck failed to start");
+        .build(tauri::generate_context!())
+        .expect("RunnerDeck failed to start")
+        .run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                pause::continue_after_exit();
+            }
+        });
 }
 
 #[cfg(test)]

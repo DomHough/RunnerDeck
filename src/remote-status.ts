@@ -31,7 +31,7 @@ export function useRemoteStatus(runner: Runner, storage: boolean) {
     storage,
     runner.labels,
   ]);
-  const enabled = visible && !!session.login && registered;
+  const enabled = visible && !!session.login && registered && !runner.renewing;
   const [sample, setSample] = useState<{
     key: string;
     session: typeof session;

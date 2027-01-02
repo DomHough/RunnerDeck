@@ -1,0 +1,69 @@
+name: RunnerDeck continuity
+run-name: "Continuity ${{ inputs.label }}"
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        required: true
+        type: string
+permissions: {}
+env:
+  PROBE: ${{ github.run_id }}
+  npm_config_ignore_scripts: "true"
+  npm_config_audit: "false"
+  npm_config_fund: "false"
+jobs:
+  seed:
+    runs-on: [self-hosted, "rd-${{ inputs.label }}"]
+    timeout-minutes: 4
+    steps:
+      - name: Populate caches and wait for pause
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$CARGO_HOME" && test -n "$npm_config_cache"
+          mkdir -p "$RUNNER_TOOL_CACHE" src
+          printf '[package]\nname="probe"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nitoa="=1.0.15"\n' > Cargo.toml
+          touch src/lib.rs
+          cargo fetch
+          npm cache add is-number@7.0.0
+          printf '%s\n' "$PROBE" > .workspace-probe
+          printf '%s\n' "$PROBE" > "$RUNNER_TOOL_CACHE/probe"
+          printf '%s\n' "$CARGO_HOME" "$npm_config_cache" "$RUNNER_TOOL_CACHE" "$GITHUB_WORKSPACE" > .paths
+          touch .ready
+          for i in {1..150}; do
+            if test -f .release; then echo 'Pause acknowledged'; exit 0; fi
+            sleep 1
+          done
+          exit 1
+  resume:
+    needs: seed
+    runs-on: [self-hosted, "rd-${{ inputs.label }}"]
+    timeout-minutes: 3
+    steps:
+      - name: Check workspace, tools and offline caches after resume
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmp .paths <(printf '%s\n' "$CARGO_HOME" "$npm_config_cache" "$RUNNER_TOOL_CACHE" "$GITHUB_WORKSPACE")
+          test "$(cat .workspace-probe)" = "$PROBE"
+          test "$(cat "$RUNNER_TOOL_CACHE/probe")" = "$PROBE"
+          cargo fetch --locked --offline
+          npm pack --ignore-scripts --offline is-number@7.0.0
+          echo "$PROBE" > .resumed
+  turnover:
+    needs: resume
+    runs-on: [self-hosted, "rd-${{ inputs.label }}"]
+    timeout-minutes: 3
+    steps:
+      - name: Check again after automatic listener turnover
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmp .paths <(printf '%s\n' "$CARGO_HOME" "$npm_config_cache" "$RUNNER_TOOL_CACHE" "$GITHUB_WORKSPACE")
+          test "$(cat .workspace-probe)" = "$PROBE"
+          test "$(cat .resumed)" = "$PROBE"
+          test "$(cat "$RUNNER_TOOL_CACHE/probe")" = "$PROBE"
+          cargo fetch --locked --offline
+          npm pack --offline --ignore-scripts is-number@7.0.0
+          echo "$PROBE" > .complete

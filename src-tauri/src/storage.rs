@@ -305,7 +305,7 @@ pub(super) fn stopped(dir: &Path, runner: &Runner) -> Result<()> {
     no_runner_processes(dir, runner)
 }
 
-fn no_runner_processes(dir: &Path, runner: &Runner) -> Result<()> {
+pub(super) fn no_runner_processes(dir: &Path, runner: &Runner) -> Result<()> {
     // A detached worker can outlive its listener. Don't rely on the saved PID.
     let mut system = System::new();
     if system.refresh_processes_specifics(
@@ -491,6 +491,7 @@ fn children(path: &Path) -> Vec<PathBuf> {
 }
 #[cfg(target_os = "macos")]
 fn recover_service(dir: &Path, expected: &str, label: &str) -> Result<()> {
+    let _gate = pause::allow_changes()?;
     let slot = entry(dir)?;
     let _guard = slot.operation.try_lock().map_err(err)?;
     let _lease = installation_lock(dir)?;
@@ -508,6 +509,9 @@ fn recover_service(dir: &Path, expected: &str, label: &str) -> Result<()> {
         }
     }
     no_runner_processes(dir, &runner)?;
+    if cycle::ticket(dir, &runner)?.is_some_and(|t| t.pending(&runner)) {
+        return Ok(());
+    }
     platform::start_exited(dir, label)?;
     write_json(&marker, &(expected, now))
 }
@@ -560,3 +564,29 @@ pub(super) fn scheduled_pass(recovery_only: bool) {
 
 #[cfg(test)]
 mod tests;
+
+// Registration IDs change after ephemeral jobs. Carry only runner-owned policy
+// and cleanup evidence, never a lock or a live worker's lease.
+pub(super) fn rebind(dir: &Path, old: u64, new: u64) -> Result<()> {
+    if old == new {
+        return Ok(());
+    }
+    let _guard = POLICY_LOCK.lock().map_err(err)?;
+    let _file = policy_lock()?;
+    let files = [
+        (policy_path(Some(old))?, policy_path(Some(new))?),
+        (marker_path(old)?, marker_path(new)?),
+        (attempt_path(old)?, attempt_path(new)?),
+    ];
+    for (from, to) in &files {
+        if from.try_exists().map_err(err)? {
+            let data: Value = read_json(from)?;
+            write_json(to, &data)?;
+        }
+    }
+    completion::rebind(dir, old, new)?;
+    for (old_path, _) in files {
+        let _ = fs::remove_file(old_path);
+    }
+    Ok(())
+}

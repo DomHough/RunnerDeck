@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useGlobalPause } from "./global-pause";
 import { Performance } from "./Performance";
 import { useUpdates } from "./updates";
 import { useSnapshot } from "./snapshot";
@@ -100,6 +101,7 @@ export function App() {
       if (!identities.has(id)) session.history.delete(id);
     }
   }, [snapshot, session]);
+  const pause = useGlobalPause();
   const registered = runners.filter((r) => r.registered);
   const authRevision = useRef(0);
   const checkAuth = async () => {
@@ -270,6 +272,7 @@ export function App() {
       count: 1,
       labels: labelsOf(r),
       service: r.service,
+      ephemeral: r.ephemeral,
     });
   const queued =
     (queue.queue?.jobs.length ?? 0) + (queue.queue?.held.length ?? 0);
@@ -298,6 +301,7 @@ export function App() {
       count: batch.names.length - batch.done,
       labels: splitLabels(batch.labels),
       service: batch.service,
+      ephemeral: batch.ephemeral,
     });
   };
   const stopSetup = (batch: Batch) => {
@@ -418,6 +422,7 @@ export function App() {
   );
   return (
     <Session.Provider value={session}>
+      {pause.banner}
       <div className="app">
         <aside className="rail">
           <header className="rail-head">
@@ -439,6 +444,7 @@ export function App() {
               onClick={() => setScreen("settings")}
             />
           </header>
+          {pause.control}
           <div className="rail-nav">
             <button
               type="button"

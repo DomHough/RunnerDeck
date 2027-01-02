@@ -5,9 +5,12 @@ pub(super) fn foreground_running(dir: &Path, runner: &Runner) -> bool {
     runner.pid.is_some_and(|pid| pid_matches(dir, pid))
 }
 pub(super) fn start(dir: &Path, runner: &mut Runner) -> Result<()> {
-    if !dir.join(".runner").is_file() {
-        return Err("Runner is not registered".into());
+    if foreground_running(dir, runner) || service_running(dir) {
+        return Ok(());
     }
+    runner.pid = None;
+    cycle::ensure_registration(dir, runner)?;
+    cycle::arm(dir, runner, true)?;
     let expected = identity(dir, runner)?;
     resources::prepare(dir, runner);
     if dir.join(".service").is_file() {
@@ -28,7 +31,11 @@ pub(super) fn start(dir: &Path, runner: &mut Runner) -> Result<()> {
             .append(true)
             .open(dir.join(OUTPUT))
             .map_err(err)?;
-        let child = platform::foreground_command(dir)
+        let mut command = platform::foreground_command(dir);
+        if !runner.ephemeral {
+            command.arg("--once");
+        }
+        let child = command
             .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(err)?)
@@ -110,7 +117,8 @@ pub(super) fn stop(dir: &Path, runner: &mut Runner) -> Result<()> {
     if let Some(history) = &mut runner.history {
         history.clear_current();
     }
-    save(dir, runner)
+    save(dir, runner)?;
+    cycle::disarm(dir, runner)
 }
 pub(super) fn set_service(dir: &Path, runner: &mut Runner, enable: bool) -> Result<()> {
     let installed = dir.join(".service").is_file();
@@ -142,6 +150,11 @@ pub(super) fn set_service(dir: &Path, runner: &mut Runner, enable: bool) -> Resu
             start(dir, runner)?;
         }
     }
+    if enable && (!was_running || cycle::ticket(dir, runner)?.is_none()) {
+        cycle::arm(dir, runner, was_running)?;
+    } else if !enable && !was_running {
+        cycle::forget(dir)?;
+    }
     count_jobs(dir, runner)?;
     save(dir, runner)
 }
@@ -153,6 +166,8 @@ pub(super) enum Action {
     Service,
     Foreground,
     Destroy,
+    Ephemeral,
+    Once,
 }
 
 pub(super) fn change(
@@ -171,6 +186,7 @@ pub(super) fn change(
     };
     match action {
         Action::Start => start(dir, runner),
+        Action::Ephemeral | Action::Once => cycle::select(dir, runner, action == Action::Ephemeral),
         Action::Stop => stop(dir, runner),
         Action::Service => set_service(dir, runner, true),
         Action::Foreground => set_service(dir, runner, false),
@@ -189,6 +205,7 @@ pub(super) fn change(
                 unregister_runner(dir, runner)?;
             }
             verify(dir, &format!("{}:partial", runner.generation))?;
+            cycle::forget(dir)?;
             fs::remove_dir_all(dir).map_err(err)
         }
     }

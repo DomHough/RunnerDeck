@@ -34,7 +34,7 @@ function updateWords(updates: Updates, version: string) {
       installing ||
         error ||
         (release.installable
-          ? `You have ${version}.`
+          ? `You have ${version}. Runners and active jobs keep running while RunnerDeck restarts.`
           : `You have ${version}. This update needs a manual download.`),
     ];
   if (error) return [have, error];
