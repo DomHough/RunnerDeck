@@ -1,3 +1,4 @@
+import { resolveRelease } from "../.github/release-channel.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -128,4 +129,63 @@ test("array-valued matrix targets and nested selectors retain their pairs", () =
     [["self-hosted", "Linux"], ["mac-mini"], ["arm-box"]],
   );
   assert.equal(groupRequirements(report)[0].name, ".github/workflows/ci.yml");
+});
+
+test("ordinary main merges publish the exact merge commit as a dev prerelease", () => {
+  const env = {
+    GITHUB_EVENT_NAME: "push",
+    GITHUB_SHA: "merged",
+    GITHUB_RUN_NUMBER: "26",
+  };
+  const pr = {
+    merged_at: "2027-01-02",
+    merge_commit_sha: "merged",
+    head: { ref: "feat/runners" },
+    base: { ref: "main" },
+  };
+  const choose = (...prs) => resolveRelease(env, "1.1.0", () => prs);
+  assert.deepEqual(choose(pr), {
+    channel: "dev",
+    sha: "merged",
+    tag: "v1.1.1-dev.26",
+  });
+  assert.equal(choose(), null);
+  assert.equal(choose({ ...pr, merged_at: null }), null);
+  assert.equal(choose({ ...pr, merge_commit_sha: "elsewhere" }), null);
+  assert.equal(choose({ ...pr, base: { ref: "other" } }), null);
+  for (const ref of [
+    "release-please--branches--main--components--runnerdeck",
+    "release",
+    "release/1.2",
+    "release-1.2",
+  ]) {
+    assert.equal(choose({ ...pr, head: { ref } }), null);
+  }
+});
+
+test("stable drafts take priority and manual development builds stay opt-in", () => {
+  const env = {
+    GITHUB_EVENT_NAME: "workflow_dispatch",
+    GITHUB_SHA: "manual",
+    GITHUB_RUN_NUMBER: "27",
+  };
+  assert.equal(resolveRelease(env, "1.1.0"), null);
+  assert.deepEqual(resolveRelease({ ...env, PRERELEASE: "true" }, "1.1.0"), {
+    channel: "dev",
+    sha: "manual",
+    tag: "v1.1.1-dev.27",
+  });
+  assert.deepEqual(
+    resolveRelease(
+      {
+        ...env,
+        GITHUB_EVENT_NAME: "push",
+        RELEASE_CREATED: "true",
+        RELEASE_SHA: "stable",
+        RELEASE_TAG: "v1.2.0",
+      },
+      "1.2.0",
+    ),
+    { channel: "prod", sha: "stable", tag: "v1.2.0" },
+  );
 });
