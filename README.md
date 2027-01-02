@@ -163,9 +163,27 @@ The terminal loads when you open **Runner output**. It keeps 2,000 lines of scro
 
 Open **Performance** in the sidebar for CPU, memory, swap and active worker elapsed times. The panel samples the machine about every three seconds while visible. Hiding the window pauses dashboard and terminal polling. Services and scheduled cleanup continue independently. It counts visible GitHub Runner.Worker processes, including workers outside the managed installations. If the executable path cannot be matched to a local runner, the worker appears as unmapped.
 
-Set **Job target** to see a warning when the active count exceeds it. **Shared** budgets half the logical cores for Cargo. **Dedicated** budgets all but one. The estimate divides this budget by the larger of the target and active counts, with at least one build slot per job. These locally saved preferences guide manual tuning. They leave runner services, workflow configuration and scheduling unchanged.
+In the **Manual tuning guide**, set **Job target** to see a warning when the active count exceeds it. **Shared** budgets half the logical cores for Cargo. **Dedicated** budgets all but one. The estimate divides this budget by the larger of the target and active counts, with at least one build slot per job. These locally saved preferences guide manual tuning. They leave runner services, workflow configuration and scheduling unchanged.
 
 Filter **Recent jobs** by runner to compare outcomes and durations. The panel checks the six newest local worker diagnostics per runner and shows up to five completed jobs. Duration spans worker startup to the recorded job result, excluding queue time. Missing, rotated or incomplete logs can leave gaps. History refreshes when the active worker list changes and roughly every 30 seconds. The UI receives timing and outcome fields only, with no raw diagnostic text.
+
+### Automatic resource management
+
+Choose a **Build profile** under **Performance → Resource manager**. RunnerDeck adds GitHub’s local `ACTIONS_RUNNER_HOOK_JOB_STARTED` setting to registered runners and prepares new registrations. **No workflow edits are required.** Restart already-running listeners once when idle to load the setting. RunnerDeck never interrupts active jobs. A profile change takes effect for new jobs without another restart once the hook is loaded.
+
+| Profile | Concurrent jobs | Logical core budget | Available memory reserve |
+| --- | ---: | ---: | ---: |
+| Personal | 1 | 50% | 6 GiB |
+| Balanced | 2 | 75% | 4 GiB |
+| Dedicated | 3 | 90% | 2 GiB |
+
+**Off** is the default. Switching off releases queued jobs, disables admission immediately and removes RunnerDeck’s start setting. A valid script remains for listeners that have yet to restart. Existing third-party start hooks are left untouched and those runners are excluded. Completion hooks are independent. **Recheck runners** retries setup and reports conflicts. Keep the app installed at its configured path. Runners need the same OS account and application data directory as RunnerDeck. Services running under another identity are outside this pool.
+
+The hook queues whole jobs in arrival order **after GitHub assigns a runner**. Waiting occupies the runner and counts toward workflow timeouts. This includes lightweight jobs, so avoid dependent jobs waiting for each other within the same pool. If the manager fails or the wait reaches 30 minutes, the hook warns and lets the job proceed unmanaged. An independent local monitor holds capacity until the original worker exits, including cancellation. The desktop can stay closed.
+
+Slots derive from the logical core budget, rounded down to at least one. Simultaneous arrivals share capacity. Balanced and Dedicated reserve up to two slots for each later arrival. On eight logical cores with sufficient memory, Balanced gives two simultaneous jobs three slots each, or four then two if they start separately. When available memory is below the reserve (capped at half of RAM), only a single job can start with one slot. Active jobs keep their allocation. The hook appends `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and `RUNNERDECK_THREADS` to GitHub’s environment file. Explicit step settings or tool flags can override them. Slot counts are parallelism hints. Job admission also covers non-Rust jobs, but their tools may ignore the hints.
+
+The last 50 allocations retain local runner names, timing, slot count and sampled peak CPU and memory across the worker tree. Samples every three seconds can miss short processes and count shared memory more than once. No command arguments or environment values are saved. GitHub job results remain in **Recent jobs**. The optional `--manage-build` command wrapper skips its own queue inside an automatically managed job.
 
 ## Runner storage
 

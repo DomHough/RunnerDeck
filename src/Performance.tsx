@@ -1,3 +1,4 @@
+import { ResourceManager } from "./ResourceManager";
 import { useVisible } from "./visibility";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -124,9 +125,10 @@ export function Performance({ ids }: { ids: string[] }) {
           {!count && (
             <p>No worker processes detected. Idle listeners are excluded.</p>
           )}
+          <ResourceManager />
           <div className="perf-plan">
             <div className="perf-line">
-              <h3>Concurrency guide</h3>
+              <h3>Manual tuning guide</h3>
               <div className="perf-controls">
                 <label>
                   Machine{" "}

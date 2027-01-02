@@ -12,12 +12,12 @@ const SCRIPT: &str = if cfg!(windows) {
     ".runnerdeck-completion.sh"
 };
 
-fn text_path(path: &Path) -> Result<&str> {
+pub(crate) fn text_path(path: &Path) -> Result<&str> {
     path.to_str()
         .filter(|p| !p.contains(['\n', '\r', '\0']))
         .ok_or_else(|| "Unsupported hook path".into())
 }
-fn read_optional(path: &Path) -> Result<String> {
+pub(crate) fn read_optional(path: &Path) -> Result<String> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_file() && !linked(&m) => fs::read_to_string(path).map_err(err),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
@@ -64,7 +64,7 @@ pub(super) fn configured(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn replace(path: &Path, text: &str, mode: u32) -> Result<()> {
+pub(crate) fn replace(path: &Path, text: &str, mode: u32) -> Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", generation()));
     let mut f = fs::OpenOptions::new()
         .create_new(true)
@@ -153,6 +153,10 @@ pub async fn completion_hook(id: String, expected: String, enabled: Option<bool>
 // Refuse direct calls and normal workflow scripts, including calls with forged
 // job variables. The worker must have invoked the installed hook as its shell.
 fn verify_worker(dir: &Path) -> Result<()> {
+    hook_worker(dir, SCRIPT).map(|_| ())
+}
+
+pub(crate) fn hook_worker(dir: &Path, script: &str) -> Result<(u32, u64)> {
     let mut system = System::new();
     let mut pid = sysinfo::get_current_pid().map_err(err)?;
     for depth in 0..3 {
@@ -166,13 +170,13 @@ fn verify_worker(dir: &Path) -> Result<()> {
         );
         let p = system.process(pid).ok_or("Cannot identify hook caller")?;
         if depth == 1 {
-            let hook = dir.join(SCRIPT);
+            let hook = dir.join(script);
             let name = text_path(&hook)?;
             if !p.cmd().iter().any(|a| {
                 a == hook.as_os_str()
                     || (cfg!(windows) && a.to_string_lossy() == format!(". '{name}'"))
             }) {
-                return Err("Expected the installed completion script".into());
+                return Err("Expected the installed runner hook".into());
             }
         }
         if depth == 2 {
@@ -187,9 +191,9 @@ fn verify_worker(dir: &Path) -> Result<()> {
                 .map_err(err)?
                 != worker.canonicalize().map_err(err)?
             {
-                return Err("Unexpected worker for completion hook".into());
+                return Err("Unexpected worker for runner hook".into());
             }
-            return Ok(());
+            return Ok((pid.as_u32(), p.start_time()));
         }
         pid = p.parent().ok_or("Missing worker parent")?;
     }

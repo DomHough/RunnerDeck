@@ -18,6 +18,7 @@ try {
     "2026-12-22 07:20:00Z: Job build completed with result: Succeeded\n" +
     "Latest output ✓";
   await p.addInitScript((payload) => {
+    let buildProfile = "off";
     const runner = {
       id: "a/b/build",
       identity: "first:41",
@@ -156,6 +157,14 @@ try {
               },
             ];
           }
+          case "resource_manager":
+            buildProfile = args.profile ?? buildProfile;
+            return {
+              profile: buildProfile,
+              tasks: [],
+              history: [],
+              hooks: { configured: 1, restart: ["build"], warnings: [] },
+            };
           case "performance_snapshot":
             return {
               cores: 8,
@@ -368,6 +377,8 @@ try {
   );
   await btn("Performance").click();
   await text("87%").waitFor();
+  await p.getByLabel("Build profile").selectOption("balanced");
+  await p.getByText(/Up to two jobs/).waitFor();
   await text("1h 7m").waitFor();
   await text("CARGO_BUILD_JOBS=2").waitFor();
   await p.getByLabel("Machine", { exact: false }).selectOption("dedicated");
@@ -379,6 +390,7 @@ try {
   await p.getByLabel("Job target").selectOption("2");
   await btn("Queue").click();
   await btn("Performance").click();
+  assert.equal(await p.getByLabel("Build profile").inputValue(), "balanced");
   assert.equal(await p.getByLabel("Job target").inputValue(), "2");
   assert.equal(await p.getByLabel("Machine").inputValue(), "dedicated");
   await btn("New runner").click();

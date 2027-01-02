@@ -20,6 +20,7 @@ mod store;
 use identity::{generation, identity, verify};
 mod performance;
 mod platform;
+mod resources;
 mod sources;
 mod updates;
 mod workflows;
@@ -463,6 +464,7 @@ fn platform_name() -> String {
     env::consts::OS.into()
 }
 fn main() {
+    resources::handle_cli();
     #[cfg(target_os = "macos")]
     recovery::handle_cli();
     storage::completion::handle_cli();
@@ -476,6 +478,7 @@ fn main() {
             snapshot,
             performance::performance_snapshot,
             performance::performance_history,
+            resources::resource_manager,
             sources::workflow_sources,
             sources::recent_jobs,
             sources::open_run,
