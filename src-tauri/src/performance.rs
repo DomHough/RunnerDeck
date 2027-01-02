@@ -203,8 +203,7 @@ fn start_monitor(dir: Result<PathBuf>) -> Arc<Monitor> {
         std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
         let mut previous = None;
         let mut timelines = HashMap::new();
-        loop {
-            let Some(monitor) = weak.upgrade() else { break };
+        while let Some(monitor) = weak.upgrade() {
             let mut point = sample(&mut sys);
             steps::annotate(&mut point, &mut timelines);
             let active = point.workers.iter().map(Worker::trace).collect::<Vec<_>>();
