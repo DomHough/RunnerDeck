@@ -1,3 +1,4 @@
+import { CompilerTool } from "./cache-settings";
 import { useEffect, useState } from "react";
 import { CleanupPolicy } from "./storage";
 import { invoke, message, PLATFORM, type Platform, type Release } from "./api";
@@ -219,7 +220,10 @@ export function Settings({
         </section>
         <section>
           <h2 className="heading">Storage</h2>
-          <CleanupPolicy />
+          <div className="stack gap-5">
+            <CompilerTool />
+            <CleanupPolicy />
+          </div>
         </section>
         <section>
           <h2 className="heading">Runner folder</h2>

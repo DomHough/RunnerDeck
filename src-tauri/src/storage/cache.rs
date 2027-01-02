@@ -12,10 +12,38 @@ pub enum Request {
         dependencies: bool,
         compiler: bool,
         #[serde(default)]
-        repository: bool,
+        repository: Scope,
         limit: u32,
     },
     Clear,
+}
+
+// A runner's Storage panel can opt peers into compiler caching only.
+// Repository settings apply both choices to an explicit set of installations.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum Scope {
+    IncludeCompilerPeers(bool),
+    All(BTreeMap<String, String>),
+}
+impl Default for Scope {
+    fn default() -> Self {
+        Self::IncludeCompilerPeers(false)
+    }
+}
+
+const STALE: &str = "Repository runners changed. Reopen repository settings.";
+
+impl Scope {
+    fn check(&self, dir: &Path, runner: &Runner) -> Result<()> {
+        if let Self::All(members) = self {
+            let id = format!("{}/{}", runner.repo, runner.name);
+            if members.get(&id) != Some(&identity(dir, runner)?) {
+                return Err(STALE.into());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize)]
@@ -363,9 +391,15 @@ struct Peers {
     count: usize,
 }
 
+struct PeerSettings<'a> {
+    scope: &'a Scope,
+    dependencies: bool,
+    wrapper: Option<&'a str>,
+}
+
 // The caller holds the selected installation and lifecycle leases. Include
 // case variants of the same GitHub repository on case-sensitive volumes.
-fn lock_peers(dir: &Path, root: &Path, enable: Option<&str>) -> Result<Peers> {
+fn lock_peers(dir: &Path, root: &Path, enable: Option<PeerSettings<'_>>) -> Result<Peers> {
     let mut peers = Peers::default();
     let mut issues = vec![];
     let base = crate::root()?;
@@ -399,8 +433,13 @@ fn lock_peers(dir: &Path, root: &Path, enable: Option<&str>) -> Result<Peers> {
                 stopped(&peer, &runner).map_err(|e| format!("{}: {e}", runner.name))?;
                 let data = read_optional(&file)?;
                 let (deps, _, rest) = split_env(&peer, root, &data)?;
-                if let Some(wrapper) = enable {
-                    let updated = merge(rest, &block(&peer, root, deps, Some(wrapper))?)
+                if let Some(settings) = &enable {
+                    settings.scope.check(&peer, &runner)?;
+                    let deps = match settings.scope {
+                        Scope::All(_) => settings.dependencies,
+                        Scope::IncludeCompilerPeers(_) => deps,
+                    };
+                    let updated = merge(rest, &block(&peer, root, deps, settings.wrapper)?)
                         .map_err(|e| format!("{}: {e}", runner.name))?;
                     plan(&mut peers.changes, file, data, updated)?;
                 }
@@ -473,7 +512,9 @@ pub(crate) fn manage(dir: &Path, expected: &str, request: Request) -> Result<Rep
         } => {
             let _lease = lifecycle_lock(agent)?;
             stopped(dir, &runner)?;
-            if repository && !c {
+            repository.check(dir, &runner)?;
+            let all = !matches!(repository, Scope::IncludeCompilerPeers(false));
+            if matches!(repository, Scope::IncludeCompilerPeers(true)) && !c {
                 return Err("Select compiler caching to enable it for all runners".into());
             }
             let install = c && exe.is_none();
@@ -486,11 +527,24 @@ pub(crate) fn manage(dir: &Path, expected: &str, request: Request) -> Result<Rep
                 None
             };
             let updated = merge(rest, &block(dir, &root, d, wrapper)?)?;
-            let mut peers = if repository || (c && n != limit) {
-                lock_peers(dir, &root, if repository { wrapper } else { None })?
+            let mut peers = if all || (c && n != limit) {
+                lock_peers(
+                    dir,
+                    &root,
+                    all.then_some(PeerSettings {
+                        scope: &repository,
+                        dependencies: d,
+                        wrapper,
+                    }),
+                )?
             } else {
                 Peers::default()
             };
+            if let Scope::All(members) = &repository {
+                if members.len() != peers.count + 1 {
+                    return Err(STALE.into());
+                }
+            }
             let mut changes = vec![];
             let file = root.join("cache.toml");
             if c {
@@ -511,7 +565,7 @@ pub(crate) fn manage(dir: &Path, expected: &str, request: Request) -> Result<Rep
             plan(&mut changes, envfile, data, updated)?;
             changes.append(&mut peers.changes);
             apply(&changes)?;
-            configured = if repository { 1 + peers.count } else { 1 };
+            configured = if all { 1 + peers.count } else { 1 };
             dependencies = d;
             compiler = c;
         }
@@ -539,6 +593,19 @@ pub(crate) fn manage(dir: &Path, expected: &str, request: Request) -> Result<Rep
     })
 }
 
+fn compiler_tool(install: bool) -> Result<Option<PathBuf>> {
+    let _lock = file_lock("shared-cache.lock")?;
+    match binary() {
+        None if install => installer::install().map(Some),
+        found => Ok(found),
+    }
+}
+
+#[tauri::command]
+pub async fn sccache_tool(install: bool) -> Result<Option<PathBuf>> {
+    background(move || compiler_tool(install)).await
+}
+
 #[tauri::command]
 pub async fn build_cache(id: String, expected: String, request: Request) -> Result<Report> {
     background(move || with_runner(&id, || manage(&parse_id(&id)?, &expected, request))).await
@@ -553,7 +620,7 @@ mod tests {
         Request::Save {
             dependencies: enabled,
             compiler: false,
-            repository: false,
+            repository: Scope::default(),
             limit: 10,
         }
     }
@@ -631,6 +698,8 @@ mod tests {
         save(&peer, &runner).unwrap();
         write_json(&peer.join(".runner"),&serde_json::json!({"agentId":43,"agentName":"peer","gitHubUrl":"https://github.com/owner/project","workFolder":"_work"})).unwrap();
         let other = identity(&peer, &runner).unwrap();
+        assert_eq!(compiler_tool(true).unwrap(), Some(wrapper));
+        assert!(!dir.join(".env").exists());
         let save_all = || {
             manage(
                 &dir,
@@ -638,7 +707,7 @@ mod tests {
                 Request::Save {
                     compiler: true,
                     dependencies: false,
-                    repository: true,
+                    repository: Scope::IncludeCompilerPeers(true),
                     limit: 4,
                 },
             )
@@ -661,6 +730,28 @@ mod tests {
             .unwrap()
             .starts_with("KEEP=1\n"));
         assert_eq!(save_all().unwrap().configured, 2);
+
+        let apply_all = |peer_id: &str, deps: bool, compiler: bool| {
+            let request = serde_json::from_value(serde_json::json!({
+                "action":"save", "compiler":compiler, "dependencies":deps, "limit":6,
+                "repository":{"owner/project/build":id, "owner/project/peer":peer_id}
+            }))
+            .unwrap();
+            manage(&dir, &id, request)
+        };
+        assert_eq!(apply_all("stale", true, true).err().unwrap(), STALE);
+        assert!(!manage(&dir, &id, Request::Inspect).unwrap().dependencies);
+        assert_eq!(apply_all(&other, true, true).unwrap().configured, 2);
+        for (path, expected) in [(&dir, &id), (&peer, &other)] {
+            let report = manage(path, expected, Request::Inspect).unwrap();
+            assert!(report.dependencies && report.compiler);
+            assert_eq!(report.limit, 6);
+        }
+        apply_all(&other, true, false).unwrap();
+        let report = manage(&peer, &other, Request::Inspect).unwrap();
+        assert!(report.dependencies && !report.compiler);
+        apply_all(&other, false, false).unwrap();
+        assert_eq!(read_optional(&peer.join(".env")).unwrap(), "KEEP=1\n");
         fs::remove_dir_all(base).unwrap();
     }
 

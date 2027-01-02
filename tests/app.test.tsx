@@ -686,6 +686,101 @@ it("opts into recovery after quitting from macOS settings", async () => {
   expect(toggle.getAttribute("aria-checked")).toBe("true");
 });
 
+it("installs sccache from Settings without reconfiguring running runners", async () => {
+  render(<App />);
+  await tick();
+  fireEvent.click(screen.getByLabelText("Settings"));
+  await tick();
+  expect(call).toHaveBeenCalledWith("sccache_tool", { install: false });
+  call.mockResolvedValueOnce("/managed/sccache");
+  fireEvent.click(screen.getByText("Install sccache"));
+  await tick();
+  expect(call).toHaveBeenCalledWith("sccache_tool", { install: true });
+  expect(screen.getByText("/managed/sccache")).toBeTruthy();
+  expect(call.mock.calls.some(([name]) => name === "build_cache")).toBe(false);
+});
+
+it("shows the running runner blocking a repository cache update", async () => {
+  const answer = call.getMockImplementation()!;
+  call.mockImplementation(async (name, args) =>
+    name === "build_cache"
+      ? { available: true, dependencies: false, compiler: false, limit: 10 }
+      : answer(name, args),
+  );
+  render(<App />);
+  await tick();
+  fireEvent.click(screen.getByTitle("Open repository page"));
+  await tick();
+  fireEvent.click(screen.getByRole("button", { name: "Repository settings" }));
+  await tick();
+  expect(screen.getByText(/applying changes: one/)).toBeTruthy();
+  expect(
+    (
+      screen.getByRole("button", {
+        name: "Apply to all runners",
+      }) as HTMLButtonElement
+    ).disabled,
+  ).toBe(true);
+});
+
+it("applies both cache choices to the displayed repository after resolving mixed settings", async () => {
+  runners = [
+    { ...runner, running: false },
+    {
+      ...runner,
+      name: "two",
+      id: "a/b/two",
+      identity: "def:43",
+      running: false,
+    },
+    { ...runner, repo: "a/c", id: "a/c/three", name: "three" },
+  ];
+  const answer = call.getMockImplementation()!;
+  call.mockImplementation(async (name, args) => {
+    if (name !== "build_cache") return answer(name, args);
+    const { id, request } = args as { id: string; request: { action: string } };
+    const saved = request.action === "save";
+    return {
+      available: true,
+      dependencies: saved || id === runner.id,
+      compiler: saved,
+      limit: 10,
+      configured: 2,
+    };
+  });
+  render(<App />);
+  await tick();
+  fireEvent.click(screen.getAllByTitle("Open repository page")[0]!);
+  await tick();
+  fireEvent.click(screen.getByRole("button", { name: "Repository settings" }));
+  await tick();
+  expect(screen.getByText("Enabled on 1 of 2")).toBeTruthy();
+  const apply = screen.getByRole("button", {
+    name: "Apply to all runners",
+  }) as HTMLButtonElement;
+  expect(apply.disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText("Cargo home and npm cache"), {
+    target: { value: "on" },
+  });
+  fireEvent.change(screen.getByLabelText("Rust compiler cache (sccache)"), {
+    target: { value: "on" },
+  });
+  fireEvent.click(apply);
+  await tick();
+  expect(call).toHaveBeenCalledWith("build_cache", {
+    id: runner.id,
+    expected: runner.identity,
+    request: {
+      action: "save",
+      dependencies: true,
+      compiler: true,
+      limit: 10,
+      repository: { "a/b/one": "abc:42", "a/b/two": "def:43" },
+    },
+  });
+  expect(screen.getByText(/Saved for 2 runners/)).toBeTruthy();
+});
+
 it("offers verified installation and enables the compiler across a repository only on request", async () => {
   const cache = {
     dependencies: false,

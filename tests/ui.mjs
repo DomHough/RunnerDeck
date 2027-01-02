@@ -172,6 +172,9 @@ try {
               stats: null,
               ...m.cache,
             };
+          case "sccache_tool":
+            if (args.install) m.sccache = "/managed/sccache";
+            return m.sccache ?? null;
           case "storage_policy":
             return ["retain", null];
           case "completion_hook":
@@ -560,6 +563,15 @@ try {
   await btn("Do next on alpha").click();
   await text("1. alpha").waitFor();
   await p.getByTitle("Open repository page").first().click();
+  await btn("Repository settings").click();
+  await p
+    .getByLabel("Cargo home and npm cache", { exact: true })
+    .selectOption("on");
+  await p
+    .getByLabel("Rust compiler cache (sccache)", { exact: true })
+    .selectOption("on");
+  await p.getByLabel("Compiler limit").waitFor();
+  await btn("Close repository settings").click();
   await text("2. beta").waitFor();
   assert.equal(await text("1. alpha").count(), 0);
   await checkRunLink();
@@ -600,6 +612,8 @@ try {
   assert.ok(await btn("Register runner").isEnabled());
   await btn("Cancel").click();
   await btn("Settings").click();
+  await btn("Install sccache").click();
+  await text("/managed/sccache").waitFor();
   await p.getByLabel("Cleanup policy").selectOption("limit");
   await btn("Save policy").click();
   await text("Policy saved").waitFor();

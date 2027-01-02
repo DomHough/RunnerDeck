@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { invoke, type Runner } from "./api";
 
-type Report = {
+export type Report = {
   dependencies: boolean;
   compiler: boolean;
   available: boolean;

@@ -230,9 +230,13 @@ Choose a default under **Settings → Default workspace cleanup**. Each runner c
 
 ### Shared build cache
 
-Stop a runner, open **Storage → Shared build cache**, select the caches to share and choose **Save cache settings**. For Rust builds, select **Share Rust compiler cache (sccache)**. To enable it across the repository, stop all its local runners and select **Enable compiler caching for all runners** before saving. This applies once to current installations and preserves the other runners’ Cargo and npm settings. RunnerDeck checks for busy runners and conflicting settings before writing changes. Start the runners again to apply the settings.
+**Install once per user.** Open **Settings → Storage** and choose **Install sccache**. If a compatible copy is already available, RunnerDeck shows its path. You can install while jobs run. Installation leaves all runner settings unchanged.
 
-If no compatible copy is available, choose **Install sccache and enable**. RunnerDeck downloads the official [sccache 0.23.0 release](https://github.com/mozilla/sccache/releases/tag/v0.23.0) for your platform, verifies its SHA-256 checksum against the value bundled with RunnerDeck and checks the executable version. The installation lives under RunnerDeck’s per-user application data folder and is reused across repositories. It needs internet access for the first download and leaves your system PATH unchanged.
+**Configure a repository.** Select its name in the sidebar and open **Repository settings → Shared build cache**. Check how many local runners use each cache. Choose **On for all** or **Off for all** separately for Cargo home and npm together, and for the Rust compiler cache. Resolve any mixed settings before saving. To share everything, choose **On for all** for both. Wait for jobs to finish, stop all runners in the repository, then choose **Apply to all runners** and start them again. This updates current installations only. Turning caching off keeps cached files.
+
+**Configure one runner.** Open its **Storage → Shared build cache** panel. The optional repository checkbox here applies compiler caching to peers while preserving their Cargo and npm settings.
+
+Both panels can install sccache when enabling compiler caching. RunnerDeck downloads the official [sccache 0.23.0 release](https://github.com/mozilla/sccache/releases/tag/v0.23.0) for your platform, verifies its SHA-256 checksum against the value bundled with RunnerDeck and checks the executable version. The installation lives under RunnerDeck’s per-user application data folder and is reused across repositories. It needs internet access for the first download and leaves your system PATH unchanged.
 
 Sharing is off by default. RunnerDeck adds a managed block to each installation’s `.env` and refuses conflicting settings. Jobs can override environment variables. Container jobs need access to the host paths and tools.
 

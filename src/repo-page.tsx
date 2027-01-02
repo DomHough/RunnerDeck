@@ -1,3 +1,4 @@
+import { RepositorySettings } from "./cache-settings";
 import { QueueSection } from "./QueueSection";
 import { LocalQueue } from "./ResourceManager";
 import { useMemo } from "react";
@@ -173,6 +174,10 @@ export function RepoPage({
             </span>
           </div>
           <div className="row gap-2">
+            <RepositorySettings
+              key={JSON.stringify(ready.map((r) => [r.id, r.identity]).sort())}
+              runners={ready}
+            />
             <Button icon="external" onClick={() => open("open_repo", { repo })}>
               Open in GitHub
             </Button>
