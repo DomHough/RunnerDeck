@@ -1,32 +1,58 @@
-//! Local samples only. Never send process arguments, log lines or step names to the webview.
+//! Local samples and filtered step labels only. Never send process arguments or raw log lines to the webview.
+pub(crate) mod archive;
+mod steps;
 use crate::{background, parse_id, safe_location, Result};
 use serde::Serialize;
 use std::{
+    collections::{HashMap, VecDeque},
     fs,
     io::{Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use time::{macros::format_description, PrimitiveDateTime};
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct Sample {
+    at: u64,
     cores: usize,
     cpu: f32,
     memory: u64,
     total: u64,
     swap: u64,
     workers: Vec<Worker>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recording_error: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Worker {
+    step: Option<String>,
+    #[serde(skip)]
+    exe: Option<PathBuf>,
+    started: u64,
     id: Option<String>,
+    pid: u32,
+    cpu: f32,
+    memory: u64,
+    processes: usize,
     seconds: u64,
+}
+
+impl Worker {
+    fn trace(&self) -> archive::Trace {
+        archive::Trace {
+            pid: self.pid,
+            started: self.started,
+        }
+    }
 }
 
 #[derive(Serialize)]
 pub(crate) struct Job {
+    trace: Option<archive::Trace>,
     id: String,
     start: i64,
     seconds: u64,
@@ -43,21 +69,41 @@ fn dirs(ids: Vec<String>) -> Result<Vec<(String, std::path::PathBuf)>> {
         .collect()
 }
 
-fn sample(ids: Vec<String>) -> Result<Sample> {
-    let paths = dirs(ids)?
-        .into_iter()
-        .filter_map(|(id, dir)| Some((id, dir.canonicalize().ok()?)))
-        .collect::<Vec<_>>();
-    let mut sys = System::new();
+// Consume each edge once. A nested worker owns its own subtree.
+fn process_tree(root: Pid, roots: &[Pid], children: &mut HashMap<Pid, Vec<Pid>>) -> Vec<Pid> {
+    let mut tree = vec![root];
+    let mut index = 0;
+    while index < tree.len() {
+        if let Some(next) = children.remove(&tree[index]) {
+            tree.extend(next.into_iter().filter(|pid| !roots.contains(pid)));
+        }
+        index += 1;
+    }
+    tree
+}
+
+fn refresh(sys: &mut System) {
     sys.refresh_cpu_usage();
-    sys.refresh_memory();
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
         ProcessRefreshKind::nothing()
             .without_tasks()
-            .with_exe(UpdateKind::Always),
+            .with_cpu()
+            .with_memory()
+            .with_exe(UpdateKind::OnlyIfNotSet),
     );
+}
+
+fn sample(sys: &mut System) -> Sample {
+    refresh(sys);
+    sys.refresh_memory();
+    let mut children = HashMap::<Pid, Vec<Pid>>::new();
+    for (pid, process) in sys.processes() {
+        if let Some(parent) = process.parent() {
+            children.entry(parent).or_default().push(*pid);
+        }
+    }
     let mut workers = Vec::new();
     for p in sys.processes().values() {
         let name = p.name().to_string_lossy();
@@ -67,34 +113,121 @@ fn sample(ids: Vec<String>) -> Result<Sample> {
             continue;
         }
         let path = p.exe().and_then(|exe| exe.canonicalize().ok());
-        let id = paths
-            .iter()
-            .find(|(_, dir)| {
-                path.as_ref()
-                    .is_some_and(|exe| exe.starts_with(dir.join("bin")))
-            })
-            .map(|(id, _)| id.clone());
         workers.push(Worker {
-            id,
+            step: None,
+            id: None,
+            exe: path,
+            started: p.start_time(),
+            pid: p.pid().as_u32(),
+            cpu: 0.,
+            memory: 0,
+            processes: 0,
             seconds: p.run_time(),
         });
     }
-    workers.sort_by_key(|w| std::cmp::Reverse(w.seconds));
-    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-    sys.refresh_cpu_usage();
-    Ok(Sample {
+    let roots: Vec<_> = workers.iter().map(|w| Pid::from_u32(w.pid)).collect();
+    for (worker, root) in workers.iter_mut().zip(&roots) {
+        for pid in process_tree(*root, &roots, &mut children) {
+            if let Some(process) = sys.process(pid) {
+                worker.cpu += process.cpu_usage();
+                worker.memory += process.memory();
+                worker.processes += 1;
+            }
+        }
+    }
+    workers.sort_by_key(|w| (std::cmp::Reverse(w.seconds), w.pid));
+    Sample {
+        at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
         cores: sys.cpus().len(),
         cpu: sys.global_cpu_usage(),
         memory: sys.used_memory(),
         total: sys.total_memory(),
         swap: sys.used_swap(),
         workers,
-    })
+        recording_error: None,
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Monitor(Mutex<VecDeque<Sample>>);
+
+impl Monitor {
+    fn record(&self, next: Sample) {
+        let mut history = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        history.retain(|s| s.at < next.at && next.at - s.at <= 3_600_000);
+        if history.len() >= 1201 {
+            history.pop_front();
+        }
+        history.push_back(next);
+    }
+
+    fn read(&self, ids: Vec<String>, minutes: u64) -> Result<Vec<Sample>> {
+        // Resolve runner labels only when the panel opens, outside the sampler lock.
+        let paths = dirs(ids)?
+            .into_iter()
+            .filter_map(|(id, dir)| Some((id, dir.canonicalize().ok()?.join("bin"))))
+            .collect::<Vec<_>>();
+        let mut history: Vec<_> = {
+            let buffer = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let end = buffer.back().map_or(0, |s| s.at);
+            buffer
+                .iter()
+                .filter(|s| end.saturating_sub(s.at) <= minutes.clamp(2, 60) * 60_000)
+                .cloned()
+                .collect()
+        };
+        for worker in history.iter_mut().flat_map(|s| &mut s.workers) {
+            worker.id = paths
+                .iter()
+                .find(|(_, bin)| worker.exe.as_ref().is_some_and(|exe| exe.starts_with(bin)))
+                .map(|(id, _)| id.clone());
+        }
+        Ok(history)
+    }
+}
+
+// Only the desktop app starts this thread. Hidden webviews may suspend JS timers.
+pub(crate) fn monitor() -> Arc<Monitor> {
+    start_monitor(archive::directory())
+}
+
+fn start_monitor(dir: Result<PathBuf>) -> Arc<Monitor> {
+    let state = Arc::new(Monitor::default());
+    let weak = Arc::downgrade(&state);
+    std::thread::spawn(move || {
+        let mut sys = System::new();
+        refresh(&mut sys);
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        let mut previous = None;
+        let mut timelines = HashMap::new();
+        while let Some(monitor) = weak.upgrade() {
+            let mut point = sample(&mut sys);
+            steps::annotate(&mut point, &mut timelines);
+            let active = point.workers.iter().map(Worker::trace).collect::<Vec<_>>();
+            point.recording_error = match &dir {
+                Ok(path) => archive::record(path, &point, previous.as_ref() != Some(&active)).err(),
+                Err(error) => Some(error.clone()),
+            };
+            previous = Some(active);
+            monitor.record(point);
+            drop(monitor);
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    });
+    state
 }
 
 #[tauri::command]
-pub(crate) async fn performance_snapshot(ids: Vec<String>) -> Result<Sample> {
-    background(move || sample(ids)).await
+pub(crate) async fn performance_snapshot(
+    ids: Vec<String>,
+    minutes: u64,
+    state: tauri::State<'_, Arc<Monitor>>,
+) -> Result<Vec<Sample>> {
+    let monitor = Arc::clone(state.inner());
+    background(move || monitor.read(ids, minutes)).await
 }
 
 fn parse_job(id: &str, name: &str, tail: &str) -> Option<Job> {
@@ -124,6 +257,7 @@ fn parse_job(id: &str, name: &str, tail: &str) -> Option<Job> {
     .assume_utc()
     .unix_timestamp();
     Some(Job {
+        trace: None,
         id: id.to_owned(),
         start,
         seconds: (end - start).try_into().ok()?,
@@ -165,12 +299,23 @@ fn history(id: &str, dir: &Path) -> Vec<Job> {
 }
 
 #[tauri::command]
-pub(crate) async fn performance_history(ids: Vec<String>) -> Result<Vec<Job>> {
+pub(crate) async fn performance_history(
+    ids: Vec<String>,
+    state: tauri::State<'_, Arc<Monitor>>,
+) -> Result<Vec<Job>> {
+    let active = state
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .back()
+        .map(|s| s.workers.iter().map(Worker::trace).collect::<Vec<_>>())
+        .unwrap_or_default();
     background(move || {
         let mut jobs = Vec::new();
         for (id, dir) in dirs(ids)? {
             jobs.extend(history(&id, &dir));
         }
+        archive::merge(&archive::directory()?, &mut jobs, &active)?;
         jobs.sort_by_key(|j| std::cmp::Reverse(j.start));
         Ok(jobs)
     })
@@ -222,7 +367,11 @@ mod tests {
             .split(',')
             .map(str::to_owned)
             .collect();
-        let s = sample(ids.clone()).unwrap();
+        let monitor = Monitor::default();
+        let mut current = sample(&mut System::new());
+        steps::annotate(&mut current, &mut HashMap::new());
+        monitor.record(current);
+        let s = monitor.read(ids.clone(), 2).unwrap();
         let jobs: Vec<_> = dirs(ids)
             .unwrap()
             .into_iter()
@@ -233,8 +382,53 @@ mod tests {
     }
 
     #[test]
+    fn nested_workers_do_not_double_count_children() {
+        let [a, b, c, d, e] = [1, 2, 3, 4, 5].map(Pid::from_u32);
+        let mut children = HashMap::from([(a, vec![b, c]), (b, vec![d]), (c, vec![e])]);
+        assert_eq!(process_tree(a, &[a, c], &mut children), vec![a, b, d]);
+        assert_eq!(process_tree(c, &[a, c], &mut children), vec![c, e]);
+    }
+
+    #[test]
     fn sample_host() {
-        let s = sample(vec![]).unwrap();
+        let tmp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let monitor = start_monitor(Ok(tmp.clone()));
+        // No webview or snapshot requests while the sampler runs.
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(100));
+            if monitor.0.lock().unwrap().len() >= 2 {
+                break;
+            }
+        }
+        let history = monitor.read(vec![], 2).unwrap();
+        assert!(history.len() >= 2);
+        assert!(history.iter().all(|s| s.recording_error.is_none()));
+        drop(monitor);
+        if tmp.exists() {
+            fs::remove_dir_all(tmp).unwrap();
+        }
+        let s = history.last().unwrap();
         assert!(s.cores > 0 && s.total > 0 && s.cpu.is_finite());
+        assert!(!serde_json::to_string(&history).unwrap().contains("\"exe\""));
+    }
+
+    #[test]
+    fn rolling_window_expires_samples_and_resets_on_clock_reversal() {
+        let monitor = Monitor::default();
+        let mut point = sample(&mut System::new());
+        for at in 0..100 {
+            point.at = at * 3000;
+            monitor.record(point.clone());
+        }
+        let history = monitor.read(vec![], 2).unwrap();
+        assert_eq!(history.len(), 41);
+        assert_eq!(monitor.read(vec![], 10).unwrap().len(), 100);
+        assert_eq!(history[0].at, 59 * 3000);
+        point.at += 121_000;
+        monitor.record(point.clone());
+        assert_eq!(monitor.read(vec![], 2).unwrap().len(), 1);
+        point.at = 0;
+        monitor.record(point);
+        assert_eq!(monitor.read(vec![], 2).unwrap().len(), 1);
     }
 }

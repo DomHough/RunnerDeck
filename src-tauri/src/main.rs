@@ -472,12 +472,14 @@ fn main() {
     forget_downloads();
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(performance::monitor())
         .invoke_handler(tauri::generate_handler![
             #[cfg(target_os = "macos")]
             recovery::background_recovery,
             snapshot,
             performance::performance_snapshot,
             performance::performance_history,
+            performance::archive::worker_usage,
             resources::resource_manager,
             sources::workflow_sources,
             sources::recent_jobs,
