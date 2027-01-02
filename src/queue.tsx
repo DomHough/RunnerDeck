@@ -1,3 +1,5 @@
+import { QueueSection } from "./QueueSection";
+import { LocalQueue } from "./ResourceManager";
 import { useVisible } from "./visibility";
 import type { AccountSession } from "./session";
 import { createContext, useContext, useEffect, useState } from "react";
@@ -206,25 +208,6 @@ function sort(
   };
 }
 
-function Section({
-  title,
-  note,
-  children,
-}: {
-  title: string;
-  note?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <section className="queue-part">
-      <div className="queue-title">
-        <h2 className="heading">{title}</h2>
-        {note && <span className="small soft">{note}</span>}
-      </div>
-      <ul>{children}</ul>
-    </section>
-  );
-}
 function Row({
   icon,
   name,
@@ -308,7 +291,7 @@ export function QueueRow({
     />
   );
 }
-const oldestFirst = <T extends { since: string | null }>(items: T[]) =>
+export const oldestFirst = <T extends { since: string | null }>(items: T[]) =>
   [...items].sort((a, b) => (a.since ?? "").localeCompare(b.since ?? ""));
 /** Says what has to end before a held run can go, and which runner that is on. */
 export function heldBehind({ place }: Held, runners: Runner[]) {
@@ -323,18 +306,17 @@ export function heldBehind({ place }: Held, runners: Runner[]) {
   const first = `${holder.name} is running${on ? ` on ${on.name}` : ""}`;
   return ahead && ahead > 1 ? `${ahead} runs ahead. ${first}` : first;
 }
-export function HeldRows({
-  held,
+export function HeldRow({
+  item,
   runners,
   onOpen,
 }: {
-  held: Held[];
+  item: Held;
   runners: Runner[];
   onOpen: (url: string) => void;
 }) {
-  return oldestFirst(held).map((item) => (
+  return (
     <Row
-      key={item.link.url}
       icon={<MarkIcon mark="held" label="Held" />}
       name={item.name}
       from={join(item.link.workflow, item.link.branch, item.repo)}
@@ -343,7 +325,7 @@ export function HeldRows({
       url={item.link.url}
       onOpen={onOpen}
     />
-  ));
+  );
 }
 // Only elapsed labels subscribe to ticks. Large queue and repository pages
 // need no extra label matching or history sorting when a second passes.
@@ -396,25 +378,24 @@ export function QueuePage({
   // Several jobs behind one runner could run side by side on a second one.
   const alone = waiting.flatMap((entry) => entry.only ?? []);
   const bottleneck = alone.find((r) => alone.filter((o) => o === r).length > 1);
-  const rows = (entries: Entry[]) =>
-    entries.map((entry) => (
-      <QueueRow
-        key={entry.job.link.url}
-        entry={entry}
-        busy={busy}
-        onOpen={openUrl}
-      />
-    ));
+  const row = (entry: Entry) => (
+    <QueueRow
+      key={entry.job.link.url}
+      entry={entry}
+      busy={busy}
+      onOpen={openUrl}
+    />
+  );
   return (
     <main className="page scroll">
       <div className="queue">
         <div className="stack gap-1">
           <h1 className="page-title">Queue</h1>
           <p className="small soft">
-            Jobs waiting for your runners, in every repository that has one
-            here.
+            Jobs waiting for local capacity or a runner across all repositories.
           </p>
         </div>
+        <LocalQueue />
         {!signedIn ? (
           <Banner
             title="Connect GitHub to see waiting jobs"
@@ -443,40 +424,57 @@ export function QueuePage({
           }
         >
           {stuck.length > 0 && (
-            <Section
+            <QueueSection
+              items={stuck}
               title="Can’t run yet"
               note="No runner of yours can take these as things are."
             >
-              {rows(stuck)}
-            </Section>
+              {row}
+            </QueueSection>
           )}
           {waiting.length > 0 && (
-            <Section
+            <QueueSection
+              items={waiting}
+              footer={
+                bottleneck && (
+                  <div className="queue-tip">
+                    <span className="small wrap">
+                      Only {bottleneck.name} can take{" "}
+                      {alone.filter((r) => r === bottleneck).length} of these
+                      jobs, one at a time. A second runner like it could start
+                      one now.
+                    </span>
+                    <Button
+                      small
+                      icon="copy"
+                      onClick={() => onDuplicate(bottleneck)}
+                    >
+                      Duplicate {bottleneck.name}
+                    </Button>
+                  </div>
+                )
+              }
               title="Waiting"
               note="Oldest first. GitHub decides the final order."
             >
-              {rows(waiting)}
-            </Section>
-          )}
-          {bottleneck && (
-            <div className="queue-tip">
-              <span className="small wrap">
-                Only {bottleneck.name} can take{" "}
-                {alone.filter((r) => r === bottleneck).length} of these jobs,
-                one at a time. A second runner like it could start one now.
-              </span>
-              <Button small icon="copy" onClick={() => onDuplicate(bottleneck)}>
-                Duplicate {bottleneck.name}
-              </Button>
-            </div>
+              {row}
+            </QueueSection>
           )}
           {held.length > 0 && (
-            <Section
+            <QueueSection
+              items={oldestFirst(held)}
               title="Held by their workflow"
               note="It only lets one run go at a time, whichever runners are free."
             >
-              <HeldRows held={held} runners={runners} onOpen={openUrl} />
-            </Section>
+              {(item) => (
+                <HeldRow
+                  key={item.link.url}
+                  item={item}
+                  runners={runners}
+                  onOpen={openUrl}
+                />
+              )}
+            </QueueSection>
           )}
           {signedIn &&
             !error &&
@@ -486,12 +484,12 @@ export function QueuePage({
               <p className="body soft" role="status">
                 {!queue
                   ? "Checking GitHub for waiting jobs…"
-                  : "Nothing is waiting. New jobs show here until a runner takes them."}
+                  : "No jobs are waiting on GitHub."}
               </p>
             )}
           {working.length > 0 && (
-            <Section title="Running">
-              {working.map((runner) => (
+            <QueueSection items={working} title="Running">
+              {(runner) => (
                 <Row
                   key={runner.id}
                   icon={<MarkIcon mark="now" label="Running" />}
@@ -507,8 +505,8 @@ export function QueuePage({
                   url={runner.current_link?.url}
                   onOpen={openUrl}
                 />
-              ))}
-            </Section>
+              )}
+            </QueueSection>
           )}
         </QueueClock>
       </div>

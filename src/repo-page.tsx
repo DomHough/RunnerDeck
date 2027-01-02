@@ -1,3 +1,5 @@
+import { QueueSection } from "./QueueSection";
+import { LocalQueue } from "./ResourceManager";
 import { useMemo } from "react";
 import { useHistoryLinks } from "./activity";
 import {
@@ -12,7 +14,8 @@ import {
 } from "./api";
 import { check, machineWords, useWorkflows } from "./labels";
 import {
-  HeldRows,
+  HeldRow,
+  oldestFirst,
   QueueRow,
   sortQueue,
   QueueClock,
@@ -206,44 +209,47 @@ export function RepoPage({
             </span>
           </section>
         </div>
-        <section className="queue-part">
-          <div className="queue-title">
-            <h2 className="heading">Queue</h2>
-            <span className="small soft wrap" role="status">
-              {!signedIn
-                ? "Connect GitHub to see waiting jobs."
-                : unchecked
-                  ? `Couldn’t check for waiting jobs. ${unchecked}`
-                  : !queue.queue
-                    ? "Checking GitHub…"
-                    : join(
-                        waiting.length > 0 && `${waiting.length} waiting`,
-                        stuck.length > 0 && `${stuck.length} can’t run yet`,
-                        held.length > 0 &&
-                          `${held.length} held by ${held.length === 1 ? "its" : "their"} workflow`,
-                      ) || "Nothing is waiting."}
-            </span>
-          </div>
-          {stuck.length + waiting.length + held.length > 0 && (
-            <QueueClock>
-              <ul>
-                {[...stuck, ...waiting].map((entry) => (
-                  <QueueRow
-                    key={entry.job.link.url}
-                    entry={entry}
-                    busy={context.busy}
-                    onOpen={(url) => open("open_job", { url })}
-                  />
-                ))}
-                <HeldRows
-                  held={held}
+        <LocalQueue repo={repo} />
+        <QueueClock active={stuck.length + waiting.length + held.length > 0}>
+          <QueueSection
+            title="Queue"
+            items={[...stuck, ...waiting, ...oldestFirst(held)]}
+            note={
+              <span className="small soft wrap" role="status">
+                {!signedIn
+                  ? "Connect GitHub to see waiting jobs."
+                  : unchecked
+                    ? `Couldn’t check for waiting jobs. ${unchecked}`
+                    : !queue.queue
+                      ? "Checking GitHub…"
+                      : join(
+                          waiting.length > 0 && `${waiting.length} waiting`,
+                          stuck.length > 0 && `${stuck.length} can’t run yet`,
+                          held.length > 0 &&
+                            `${held.length} held by ${held.length === 1 ? "its" : "their"} workflow`,
+                        ) || "No jobs are waiting on GitHub."}
+              </span>
+            }
+          >
+            {(entry) =>
+              "job" in entry ? (
+                <QueueRow
+                  key={entry.job.link.url}
+                  entry={entry}
+                  busy={context.busy}
+                  onOpen={(url) => open("open_job", { url })}
+                />
+              ) : (
+                <HeldRow
+                  key={entry.link.url}
+                  item={entry}
                   runners={context.runners}
                   onOpen={(url) => open("open_job", { url })}
                 />
-              </ul>
-            </QueueClock>
-          )}
-        </section>
+              )
+            }
+          </QueueSection>
+        </QueueClock>
         {all.length > 0 && (
           <section className="queue-part">
             <h2 className="heading">Runners</h2>

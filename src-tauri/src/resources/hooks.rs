@@ -171,12 +171,19 @@ fn start_job(id: &str, agent: u64) -> Result<()> {
     }
     let (pid, born) = hook_worker(&dir, SCRIPT)?;
     // Don't pass any GitHub secrets, log handles or process cleanup tokens to
-    // the monitor. It needs only the account's data location and runner name.
+    // the monitor. Allow only runner identity, queue labels and system paths.
     let mut cmd = Command::new(env::current_exe().map_err(err)?);
     cmd.env_clear()
         .current_dir(&dir)
-        .env("RUNNER_NAME", &runner.name);
+        .env("RUNNER_NAME", &runner.name)
+        .env("GITHUB_REPOSITORY", &runner.repo);
     for key in [
+        "GITHUB_WORKFLOW",
+        "GITHUB_RUN_NUMBER",
+        "GITHUB_RUN_ID",
+        "GITHUB_HEAD_REF",
+        "GITHUB_REF_NAME",
+        "GITHUB_REF_TYPE",
         "HOME",
         "XDG_DATA_HOME",
         "APPDATA",

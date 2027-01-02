@@ -80,6 +80,7 @@ export function App() {
     setPrompts((queue) => queue.slice(1));
   };
   const [typed, setTyped] = useState("");
+  const [folded, setFolded] = useState(new Set<string>());
   const [filter, setFilter] = useState("");
   const [platform, setPlatform] = useState<Platform>("macos");
   const [machine, setMachine] = useState<string[]>([]);
@@ -360,6 +361,7 @@ export function App() {
       [...shown, ...shownPending].map((r) => [r.repo.toLowerCase(), r.repo]),
     ).values(),
   ];
+  const allFolded = repos.every((repo) => folded.has(repo.toLowerCase()));
   // Its last runner can be removed while it is open.
   const showRepo =
     screen === "repo" && used.some((r) => sameLabel(r.repo, openRepo));
@@ -471,55 +473,101 @@ export function App() {
               onChange={setFilter}
             />
           </div>
+          {repos.length > 1 && !filter.trim() && (
+            <div className="rail-fold">
+              <Button
+                small
+                variant="quiet"
+                onClick={() =>
+                  setFolded(
+                    new Set(
+                      allFolded ? [] : repos.map((repo) => repo.toLowerCase()),
+                    ),
+                  )
+                }
+              >
+                {allFolded ? "Expand all runners" : "Collapse all runners"}
+              </Button>
+            </div>
+          )}
           <nav className="rail-list scroll" aria-label="Runners">
-            {repos.map((repo) => (
-              <div key={repo}>
-                <h2>
-                  <button
-                    type="button"
-                    className="repo-head code-small"
-                    title="Open repository page"
-                    aria-current={
-                      screen === "repo" && sameLabel(openRepo, repo)
-                        ? "page"
-                        : undefined
-                    }
-                    onClick={() => {
-                      navigate({ kind: "repo", repo });
-                    }}
-                  >
-                    {repo}
-                  </button>
-                </h2>
-                {shown
-                  .filter((r) => sameLabel(r.repo, repo))
-                  .map((r) => (
-                    <RunnerRow
-                      key={r.id}
-                      name={r.name}
-                      state={stateOf(r)}
-                      job={r.current_job}
-                      selected={screen === "runner" && r.id === selected}
-                      disabled={busy.has(r.id)}
-                      onSelect={() => open(r.id)}
-                      onToggle={() => toggle(r)}
-                    />
-                  ))}
-                {shownPending
-                  .filter((r) => sameLabel(r.repo, repo))
-                  .map((r) => (
-                    <PendingRow
-                      key={r.id}
-                      name={r.name}
-                      state={r.state}
-                      selected={
-                        screen === "setup" && r.batch.id === setupId && r.next
-                      }
-                      onSelect={() => openSetup(r.batch.id)}
-                    />
-                  ))}
-              </div>
-            ))}
+            {repos.map((repo) => {
+              const key = repo.toLowerCase();
+              const expanded = !!filter.trim() || !folded.has(key);
+              return (
+                <div key={key}>
+                  <div className="repo-bar">
+                    {!filter.trim() && (
+                      <Button
+                        variant="quiet"
+                        small
+                        icon={expanded ? "down" : "right"}
+                        iconOnly={`${expanded ? "Collapse" : "Expand"} runners for ${repo}`}
+                        aria-expanded={expanded}
+                        onClick={() =>
+                          setFolded((old) => {
+                            const next = new Set(old);
+                            if (expanded) next.add(key);
+                            else next.delete(key);
+                            return next;
+                          })
+                        }
+                      />
+                    )}
+                    <h2>
+                      <button
+                        type="button"
+                        className="repo-head code-small"
+                        title="Open repository page"
+                        aria-current={
+                          screen === "repo" && sameLabel(openRepo, repo)
+                            ? "page"
+                            : undefined
+                        }
+                        onClick={() => {
+                          navigate({ kind: "repo", repo });
+                        }}
+                      >
+                        {repo}
+                      </button>
+                    </h2>
+                  </div>
+                  {expanded && (
+                    <>
+                      {shown
+                        .filter((r) => sameLabel(r.repo, repo))
+                        .map((r) => (
+                          <RunnerRow
+                            key={r.id}
+                            name={r.name}
+                            state={stateOf(r)}
+                            job={r.current_job}
+                            selected={screen === "runner" && r.id === selected}
+                            disabled={busy.has(r.id)}
+                            onSelect={() => open(r.id)}
+                            onToggle={() => toggle(r)}
+                          />
+                        ))}
+                      {shownPending
+                        .filter((r) => sameLabel(r.repo, repo))
+                        .map((r) => (
+                          <PendingRow
+                            key={r.id}
+                            name={r.name}
+                            state={r.state}
+                            selected={
+                              screen === "setup" &&
+                              r.batch.id === setupId &&
+                              r.next
+                            }
+                            onSelect={() => openSetup(r.batch.id)}
+                          />
+                        ))}
+                    </>
+                  )}
+                </div>
+              );
+            })}
             {used.length > 0 && !repos.length && (
               <p className="body soft wrap">No runners match “{filter}”.</p>
             )}

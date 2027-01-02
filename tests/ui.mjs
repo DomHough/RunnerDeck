@@ -19,6 +19,22 @@ try {
     "Latest output ✓";
   await p.addInitScript((payload) => {
     let buildProfile = "off";
+    const localQueue = ["alpha", "beta"].map((runner, slot) => ({
+      slot,
+      runner,
+      repo: slot ? "a/b" : "c/d",
+      ticket: "job-" + slot,
+      run: slot
+        ? {
+            workflow: "Engine checks",
+            branch: "feature/queue",
+            number: "782",
+            id: "9876543210",
+          }
+        : null,
+      threads: 0,
+      wait: 15,
+    }));
     const runner = {
       id: "a/b/build",
       identity: "first:41",
@@ -169,11 +185,15 @@ try {
               },
             ];
           }
+          case "open_job":
+            m.openedRun = args.url;
+            return;
           case "resource_manager":
             buildProfile = args.profile ?? buildProfile;
+            if (args.next === localQueue[1].ticket) localQueue.reverse();
             return {
               profile: buildProfile,
-              tasks: [],
+              tasks: buildProfile === "off" ? [] : localQueue,
               history: [],
               hooks: { configured: 1, restart: ["build"], warnings: [] },
             };
@@ -222,6 +242,18 @@ try {
   await p.goto(server.resolvedUrls.local[0]);
   const btn = (name) => p.getByRole("button", { name, exact: true });
   const text = (label) => p.getByText(label, { exact: true });
+  const checkRunLink = async () => {
+    await p.evaluate(() => {
+      window.model.openedRun = null;
+    });
+    const link = btn("Open Engine checks #782 in GitHub");
+    await link.click();
+    assert.equal(await link.innerText(), "#782");
+    assert.equal(
+      await p.evaluate(() => window.model.openedRun),
+      "https://github.com/a/b/actions/runs/9876543210",
+    );
+  };
   const model = () => p.evaluate(() => window.model);
   await p.getByText(/GitHub online · No active job/).waitFor();
   await text("1 of 1 running · 1 incomplete").waitFor();
@@ -400,6 +432,11 @@ try {
   await text("87%").waitFor();
   await p.getByLabel("Build profile").selectOption("balanced");
   await p.getByText(/Up to two jobs/).waitFor();
+  await checkRunLink();
+  await text("feature/queue").waitFor();
+  await btn("Do next on beta").click();
+  await text("1. beta").waitFor();
+  await btn("Do next on alpha").waitFor();
   await text("1h 7m").waitFor();
   await text("CARGO_BUILD_JOBS=2").waitFor();
   await p.getByLabel("Machine", { exact: false }).selectOption("dedicated");
@@ -410,7 +447,20 @@ try {
   );
   await p.getByLabel("Job target").selectOption("2");
   await btn("Queue").click();
+  await checkRunLink();
+  await text("feature/queue").waitFor();
+  await text("1. beta").waitFor();
+  await btn("Do next on alpha").click();
+  await text("1. alpha").waitFor();
+  await p.getByTitle("Open repository page").first().click();
+  await text("2. beta").waitFor();
+  assert.equal(await text("1. alpha").count(), 0);
+  await checkRunLink();
+  await text("feature/queue").waitFor();
+  await btn("Do next on beta").click();
+  await text("1. beta").waitFor();
   await btn("Performance").click();
+  await text("1. beta").waitFor();
   assert.equal(await p.getByLabel("Build profile").inputValue(), "balanced");
   assert.equal(await p.getByLabel("Job target").inputValue(), "2");
   assert.equal(await p.getByLabel("Machine").inputValue(), "dedicated");

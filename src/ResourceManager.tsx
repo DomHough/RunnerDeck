@@ -1,8 +1,19 @@
+import { QueueSection } from "./QueueSection";
+import { sameLabel } from "./api";
+import { Button } from "./ui";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useVisible } from "./visibility";
 
 type Task = {
+  ticket: string;
+  repo?: string | null;
+  run?: {
+    id?: string | null;
+    workflow: string | null;
+    branch: string | null;
+    number: string | null;
+  } | null;
   slot: number;
   started: number;
   runner: string;
@@ -27,9 +38,10 @@ type Report = {
   hooks?: { configured: number; restart: string[]; warnings: string[] } | null;
 };
 
-export function ResourceManager() {
+function useResourceManager() {
   const [report, setReport] = useState<Report>();
   const [summary, setSummary] = useState<Report["hooks"]>();
+  const [pollError, setPollError] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const visible = useVisible();
@@ -44,10 +56,10 @@ export function ResourceManager() {
         });
         if (!closed) {
           setReport(result);
-          setError("");
+          setPollError("");
         }
       } catch (e) {
-        if (!closed) setError(String(e));
+        if (!closed) setPollError(String(e));
       } finally {
         if (!closed) timer = setTimeout(poll, 3000);
       }
@@ -58,12 +70,14 @@ export function ResourceManager() {
       clearTimeout(timer);
     };
   }, [visible, saving]);
-  async function save(profile: Profile) {
+  async function save(change: { profile: Profile } | { next: string }) {
+    if ("profile" in change) setSummary(undefined);
     setSaving(true);
     try {
-      const saved = await invoke<Report>("resource_manager", { profile });
+      const saved = await invoke<Report>("resource_manager", change);
       setReport(saved);
-      setSummary(saved.hooks);
+      if ("profile" in change) setSummary(saved.hooks);
+      setPollError("");
       setError("");
     } catch (e) {
       setError(String(e));
@@ -71,6 +85,131 @@ export function ResourceManager() {
       setSaving(false);
     }
   }
+  async function openRun(repo: string, id: string) {
+    try {
+      await invoke("open_job", {
+        url: `https://github.com/${repo}/actions/runs/${id}`,
+      });
+      setError("");
+    } catch (e) {
+      setError(`Couldn’t open the workflow run. ${String(e)}`);
+    }
+  }
+  return { report, summary, pollError, error, saving, save, openRun };
+}
+
+type Manager = ReturnType<typeof useResourceManager>;
+
+export function LocalQueue({ repo }: { repo?: string }) {
+  const manager = useResourceManager();
+  return (
+    <>
+      {manager.pollError && (
+        <p role="alert">Couldn’t check the local queue. {manager.pollError}</p>
+      )}
+      {manager.error && <p role="alert">{manager.error}</p>}
+      <LocalQueueSection manager={manager} repo={repo} />
+    </>
+  );
+}
+
+function LocalQueueSection({
+  manager,
+  repo,
+  hideEmpty,
+}: {
+  manager: Manager;
+  repo?: string;
+  hideEmpty?: boolean;
+}) {
+  const { report, saving, save } = manager;
+  if (!report) return null;
+  const waiting =
+    report.profile === "off" ? [] : report.tasks.filter((t) => !t.threads);
+  // Preserve positions in the shared queue even when showing a single repository.
+  const items = waiting
+    .map((task, index) => ({ task, position: index + 1 }))
+    .filter(({ task }) => !repo || (task.repo && sameLabel(task.repo, repo)));
+  if (hideEmpty && !items.length) return null;
+  const note =
+    report.profile === "off"
+      ? "Local scheduling is off. Choose a profile in Performance to enable it."
+      : !items.length
+        ? repo
+          ? "No jobs from this repository are waiting for local capacity."
+          : "No jobs are waiting for local capacity."
+        : repo
+          ? "Positions are shared across repositories. Do next moves a job to the front of the local queue."
+          : "Choose which job gets the next available capacity. GitHub’s queue stays unchanged.";
+  return (
+    <QueueSection title="Local queue" note={note} items={items}>
+      {({ task, position }) => (
+        <li className="local-queue-row" key={task.ticket || task.slot}>
+          <div className="queue-job wrap" id={`local-run-${task.slot}`}>
+            {(task.run?.workflow || task.run?.number) && (
+              <b>
+                <bdi>{task.run.workflow || "Run"}</bdi>
+                {task.run.number &&
+                  (task.repo &&
+                  task.run.id &&
+                  /^[1-9]\d*$/.test(task.run.id) ? (
+                    <>
+                      {" "}
+                      <button
+                        type="button"
+                        className="table-link"
+                        aria-label={`Open ${task.run.workflow || "run"} #${task.run.number} in GitHub`}
+                        title="Open workflow run in GitHub"
+                        onClick={() => {
+                          if (task.repo && task.run?.id)
+                            void manager.openRun(task.repo, task.run.id);
+                        }}
+                      >
+                        #{task.run.number}
+                      </button>
+                    </>
+                  ) : (
+                    ` #${task.run.number}`
+                  ))}
+              </b>
+            )}
+            <span>
+              {position}. {task.runner}
+            </span>
+            {!repo && task.repo && (
+              <span className="small soft">{task.repo}</span>
+            )}
+          </div>
+          <div className="queue-job wrap" id={`local-ref-${task.slot}`}>
+            {task.run?.branch && (
+              <bdi className="code-small">{task.run.branch}</bdi>
+            )}
+            <span className="small soft">
+              Waiting for capacity · {task.wait}s
+            </span>
+          </div>
+          {position === 1 ? (
+            <b>Next</b>
+          ) : (
+            <Button
+              small
+              disabled={saving || !task.ticket}
+              aria-label={`Do next on ${task.runner}`}
+              aria-describedby={`local-run-${task.slot} local-ref-${task.slot}`}
+              onClick={() => void save({ next: task.ticket })}
+            >
+              Do next
+            </Button>
+          )}
+        </li>
+      )}
+    </QueueSection>
+  );
+}
+
+export function ResourceManager() {
+  const manager = useResourceManager();
+  const { report, summary, pollError, error, saving, save } = manager;
   return (
     <section className="perf-plan">
       <div className="perf-line">
@@ -81,7 +220,9 @@ export function ResourceManager() {
             <select
               disabled={saving}
               value={report.profile}
-              onChange={(e) => void save(e.target.value as Profile)}
+              onChange={(e) =>
+                void save({ profile: e.target.value as Profile })
+              }
             >
               {Object.keys(profiles).map((p) => (
                 <option value={p} key={p}>
@@ -92,6 +233,7 @@ export function ResourceManager() {
           </label>
         )}
       </div>
+      {pollError && <p role="alert">{pollError}</p>}
       {error && <p role="alert">{error}</p>}
       {report && (
         <>
@@ -106,7 +248,7 @@ export function ResourceManager() {
               <button
                 type="button"
                 disabled={saving}
-                onClick={() => void save(report.profile)}
+                onClick={() => void save({ profile: report.profile })}
               >
                 Recheck runners
               </button>
@@ -147,16 +289,17 @@ export function ResourceManager() {
             </p>
           </details>
           {report.tasks.length === 0 && <p>No managed jobs active.</p>}
-          {report.tasks.map((t) => (
-            <div className="perf-line perf-worker" key={t.slot}>
-              <span>{t.runner}</span>
-              <span>
-                {t.threads
-                  ? t.threads + " slots · " + t.seconds + "s running"
-                  : "Waiting for capacity · " + t.wait + "s"}
-              </span>
-            </div>
-          ))}
+          {report.tasks
+            .filter((t) => t.threads)
+            .map((t) => (
+              <div className="perf-line perf-worker" key={t.slot}>
+                <span>{t.runner}</span>
+                <span>
+                  {t.threads} slots · {t.seconds}s running
+                </span>
+              </div>
+            ))}
+          <LocalQueueSection manager={manager} hideEmpty />
           {report.history.length > 0 && (
             <details>
               <summary>Managed job history ({report.history.length})</summary>
